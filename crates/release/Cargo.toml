@@ -1,0 +1,20 @@
+[package]
+name = "reborn-coordinator-release"
+description = "Builds the signed latest.json update manifest of a coordinator release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "reborn-coordinator-release"
+path = "src/main.rs"
+
+[dependencies]
+reborn-updater = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+data-encoding = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

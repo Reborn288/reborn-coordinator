@@ -1,0 +1,47 @@
+# Build output
+/target/
+**/node_modules/
+**/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# Secrets and local configuration — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+secrets/
+**/secrets/*
+!**/secrets/.gitkeep
+
+# Local data (databases, NZB exports, manifests, checkpoints)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.nzb
+!**/fixtures/**/*.nzb
+*.manifest.json
+data/
+reborn-data/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.log
+
+# JS
+.pnpm-store/
+*.tsbuildinfo
+
+# Third-party libraries fetched at build time (scripts/fetch-mediainfo.sh)
+apps/desktop/src-tauri/resources/mediainfo/
+.cargo/config.toml

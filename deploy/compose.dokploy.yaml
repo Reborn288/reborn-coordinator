@@ -1,0 +1,39 @@
+# Coordinator for Dokploy (Compose service).
+# - Dokploy clones the repo and builds the image on the server.
+# - TLS and routing: add the domain in Dokploy (service "coordinator", port
+#   8080, HTTPS/Let's Encrypt); Traefik reaches it over dokploy-network.
+# - Set REBORN_ADMIN_PASSWORD in Dokploy's Environment tab (≥ 12 chars).
+#   It is never stored in this repository.
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: coordinator
+    restart: unless-stopped
+    environment:
+      REBORN_ADMIN_PASSWORD: ${REBORN_ADMIN_PASSWORD:?set REBORN_ADMIN_PASSWORD in Dokploy}
+      REBORN_SECURE_COOKIES: "true"
+      REBORN_TRUST_PROXY: "true"
+      REBORN_LOG: ${REBORN_LOG:-info}
+    volumes:
+      - coordinator-data:/data
+    expose:
+      - "8080"
+    networks:
+      - dokploy-network
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 256
+
+volumes:
+  coordinator-data:
+
+networks:
+  dokploy-network:
+    external: true

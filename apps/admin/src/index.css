@@ -1,0 +1,83 @@
+@import "tailwindcss";
+@custom-variant dark (@media (prefers-color-scheme: dark));
+
+/*
+ * Design tokens of the admin panel. Components use these names
+ * (bg-surface, text-muted, border-line, bg-accent…) instead of raw palette
+ * colours, so light and dark mode change in one place.
+ */
+:root {
+  --bg: oklch(98.4% 0.003 250);
+  --surface: oklch(100% 0 0);
+  --surface-2: oklch(96.6% 0.005 250);
+  --line: oklch(91.5% 0.007 250);
+  --fg: oklch(22% 0.02 260);
+  --muted: oklch(52% 0.02 260);
+  --accent: oklch(56% 0.17 255);
+  --accent-fg: oklch(99% 0 0);
+  --accent-soft: oklch(95% 0.03 255);
+  --good: oklch(56% 0.14 155);
+  --good-soft: oklch(95.5% 0.04 155);
+  --warn: oklch(62% 0.15 70);
+  --warn-soft: oklch(96% 0.05 85);
+  --bad: oklch(56% 0.19 25);
+  --bad-soft: oklch(95.5% 0.03 25);
+  --info: oklch(56% 0.15 250);
+  --info-soft: oklch(95.5% 0.03 250);
+  --poster: oklch(92% 0.01 260);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: oklch(16% 0.012 260);
+    --surface: oklch(20% 0.014 260);
+    --surface-2: oklch(24% 0.016 260);
+    --line: oklch(30% 0.016 260);
+    --fg: oklch(94% 0.005 260);
+    --muted: oklch(70% 0.015 260);
+    --accent: oklch(68% 0.15 255);
+    --accent-fg: oklch(16% 0.02 260);
+    --accent-soft: oklch(30% 0.06 255);
+    --good: oklch(74% 0.14 155);
+    --good-soft: oklch(28% 0.05 155);
+    --warn: oklch(80% 0.13 80);
+    --warn-soft: oklch(30% 0.05 80);
+    --bad: oklch(72% 0.16 25);
+    --bad-soft: oklch(30% 0.06 25);
+    --info: oklch(74% 0.12 250);
+    --info-soft: oklch(29% 0.05 250);
+    --poster: oklch(27% 0.015 260);
+    color-scheme: dark;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-poster: var(--poster);
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --radius-card: 0.875rem;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}

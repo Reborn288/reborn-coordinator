@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
+
+# A newer push to the same branch or PR cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The coordinator only runs on Linux servers: everything here is Linux.
+jobs:
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar xz gitleaks
+          sudo mv gitleaks /usr/local/bin/
+      - run: gitleaks git --redact --no-banner --config .gitleaks.toml
+
+  rust:
+    name: Format, clippy & tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Includes tests/worker_e2e.rs: the pinned Reborn worker against this coordinator.
+      - run: cargo test --workspace --locked
+
+  admin:
+    name: Admin panel (typecheck & build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r typecheck
+      - run: pnpm build:admin
+
+  audit:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  docker:
+    name: Docker image (build only)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read  # paths-filter lists the PR's files
+    steps:
+      - uses: actions/checkout@v4
+      # Only when something that goes into the image changed.
+      - uses: dorny/paths-filter@v3
+        id: changes
+        with:
+          filters: |
+            image:
+              - "deploy/**"
+              - "crates/**"
+              - "apps/admin/**"
+              - "packages/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "pnpm-lock.yaml"
+      - if: steps.changes.outputs.image == 'true'
+        run: docker build -f deploy/Dockerfile -t reborn-coordinator:ci .

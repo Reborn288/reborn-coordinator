@@ -1,0 +1,1020 @@
+use reborn_coordinator::store::*;
+use reborn_protocol::{CompleteRequest, CompletedFile, FailRequest, ProgressReport, StopReason};
+use std::collections::HashSet;
+use std::sync::{Arc, Barrier};
+
+const T0: i64 = 1_800_000_000;
+
+fn settings() -> QueueSettings {
+    QueueSettings {
+        lease_secs: 100,
+        heartbeat_secs: 30,
+        max_attempts: 3,
+    }
+}
+
+fn worker(s: &Store, name: &str) -> (String, String) {
+    let e = s.create_enrollment_token("t", 3600, T0).unwrap();
+    s.register_worker(&e, name, "test", "0.1", T0).unwrap()
+}
+
+fn nzb_xml(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;a.bin&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">{id}@x</segment></segments></file></nzb>"#
+    )
+}
+
+fn complete_req(a: &reborn_protocol::Assignment, sha: &str) -> CompleteRequest {
+    CompleteRequest {
+        assignment_id: a.assignment_id.clone(),
+        lease_token: a.lease_token.clone(),
+        nzb_xml: nzb_xml(&a.job_id),
+        files: vec![CompletedFile {
+            original_name: "a.bin".into(),
+            publish_name: "a.bin".into(),
+            size: 10,
+            sha256: sha.into(),
+            sample_hash: None,
+            original_path: Vec::new(),
+            media_info: None,
+        }],
+        source_id: None,
+        bytes_downloaded: 10,
+        bytes_uploaded: 12,
+        verification: None,
+    }
+}
+
+#[test]
+fn import_normalizes_and_deduplicates() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let text = "# my list\nhttps://hoster.example/a\nhttp://www.hoster.example/a/\nhttps://hoster.example/b,5\n\nnot a link\nmagnet:?xt=urn:btih:C12FE1C06BBA254A9DC9F519B335AA7C1367A88A&dn=x\nc12fe1c06bba254a9dc9f519b335aa7c1367a88a\n";
+    let r = s.import_links(text, 0, T0).unwrap();
+    assert_eq!(
+        r,
+        ImportReport {
+            added: 3,
+            duplicates: 2,
+            invalid: 1,
+            existing: 0,
+            rejected: vec![Rejected {
+                line: 6,
+                problem: reborn_coordinator::media::Problem::Link
+            }]
+        }
+    );
+    let jobs = s.list_jobs(None, None, 100, 0).unwrap();
+    assert_eq!(
+        jobs.iter()
+            .find(|j| j.link.ends_with("/b"))
+            .unwrap()
+            .priority,
+        5
+    );
+    // re-import is fully deduplicated
+    assert_eq!(s.import_links(text, 0, T0).unwrap().added, 0);
+}
+
+#[test]
+fn concurrent_claims_never_double_assign_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    let s0 = Store::open(&db, settings()).unwrap();
+    let mut links = String::new();
+    for i in 0..20 {
+        links.push_str(&format!("https://hoster.example/f{i}\n"));
+    }
+    s0.import_links(&links, 0, T0).unwrap();
+    let workers: Vec<_> = (0..50).map(|i| worker(&s0, &format!("w{i}"))).collect();
+    let barrier = Arc::new(Barrier::new(workers.len()));
+    let handles: Vec<_> = workers
+        .into_iter()
+        .map(|(id, _)| {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                // independent connection per worker thread
+                let s = Store::open(&db, settings()).unwrap();
+                barrier.wait();
+                s.claim(&id, T0).unwrap().map(|c| c.assignment.job_id)
+            })
+        })
+        .collect();
+    let claimed: Vec<String> = handles
+        .into_iter()
+        .filter_map(|h| h.join().unwrap())
+        .collect();
+    let unique: HashSet<_> = claimed.iter().collect();
+    assert_eq!(claimed.len(), 20, "every job assigned once");
+    assert_eq!(unique.len(), claimed.len(), "no job assigned twice");
+    assert!(s0.claim(&worker(&s0, "late").0, T0).unwrap().is_none());
+}
+
+#[test]
+fn lease_expiry_requeues_and_fences_old_worker() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/x", 0, T0).unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w2, _) = worker(&s, "w2");
+    let a1 = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    assert!(s.claim(&w2, T0).unwrap().is_none(), "job is held by w1");
+    // heartbeat renews
+    let (exp, stop) = s
+        .heartbeat(
+            &w1,
+            &a1.assignment_id,
+            &a1.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 50,
+        )
+        .unwrap();
+    assert_eq!(exp, T0 + 150);
+    assert!(stop.is_none());
+    // w1 goes silent; lease expires
+    assert_eq!(s.reap_expired(T0 + 149).unwrap(), 0);
+    assert_eq!(s.reap_expired(T0 + 151).unwrap(), 1);
+    assert_eq!(s.job(&a1.job_id).unwrap().state, "retrying");
+    let a2 = s.claim(&w2, T0 + 152).unwrap().unwrap().assignment;
+    assert_eq!(a2.job_id, a1.job_id);
+    assert_eq!(a2.attempt, 2);
+    // the old worker can no longer update or complete
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a1.assignment_id,
+            &a1.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 153
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        s.complete(
+            &w1,
+            &complete_req(&a1, &"a".repeat(64)),
+            dir.path(),
+            T0 + 153
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    // nor use the new worker's lease
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a2.assignment_id,
+            &a2.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 153
+        ),
+        Err(StoreError::Unauthorized)
+    ));
+    // the new worker completes, idempotently
+    let n1 = s
+        .complete(
+            &w2,
+            &complete_req(&a2, &"b".repeat(64)),
+            dir.path(),
+            T0 + 160,
+        )
+        .unwrap();
+    let n2 = s
+        .complete(
+            &w2,
+            &complete_req(&a2, &"b".repeat(64)),
+            dir.path(),
+            T0 + 161,
+        )
+        .unwrap();
+    assert_eq!(n1, n2);
+    assert_eq!(s.job(&a1.job_id).unwrap().state, "completed");
+    let stored = s.nzb_path(dir.path(), &n1).unwrap();
+    assert!(stored.exists());
+    assert!(stored.to_str().unwrap().ends_with(".nzb.zst"));
+    // NZBs stored by older versions (plain XML) are still found.
+    let xml =
+        reborn_coordinator::nzb_storage::decode(&std::fs::read(&stored).unwrap(), 1 << 20).unwrap();
+    std::fs::remove_file(&stored).unwrap();
+    let legacy = dir.path().join(format!("{n1}.nzb"));
+    std::fs::write(&legacy, &xml).unwrap();
+    assert_eq!(s.nzb_path(dir.path(), &n1).unwrap(), legacy);
+    assert_eq!(
+        s.find_confirmed(&"b".repeat(64), 10)
+            .unwrap()
+            .unwrap()
+            .nzb_id,
+        n1
+    );
+}
+
+#[test]
+fn attempts_are_bounded_and_failures_recorded() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/y", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    for i in 0..3 {
+        let a = s.claim(&w, T0 + i).unwrap().unwrap().assignment;
+        s.fail(
+            &w,
+            &FailRequest {
+                assignment_id: a.assignment_id,
+                lease_token: a.lease_token,
+                error: "boom apikey=SECRET".into(),
+                retryable: true,
+            },
+            T0 + i,
+        )
+        .unwrap();
+    }
+    let j = &s.list_jobs(None, None, 10, 0).unwrap()[0];
+    assert_eq!(j.state, "failed");
+    assert!(
+        !j.last_error.as_ref().unwrap().contains("SECRET"),
+        "errors are redacted"
+    );
+    assert!(s.claim(&w, T0 + 10).unwrap().is_none());
+    s.retry_job(&j.id, T0 + 11).unwrap();
+    assert!(s.claim(&w, T0 + 12).unwrap().is_some());
+}
+
+#[test]
+fn cancel_revoke_and_pause() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/1\nhttps://hoster.example/2", 0, T0)
+        .unwrap();
+    let (w1, tok1) = worker(&s, "w1");
+    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    s.cancel_job(&a.job_id, T0 + 1).unwrap();
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a.assignment_id,
+            &a.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 2
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    let b = s.claim(&w1, T0 + 3).unwrap().unwrap().assignment;
+    s.revoke_worker(&w1, T0 + 4).unwrap();
+    assert!(matches!(
+        s.authenticate_worker(&tok1, T0 + 5),
+        Err(StoreError::Unauthorized)
+    ));
+    assert_eq!(
+        s.job(&b.job_id).unwrap().state,
+        "retrying",
+        "revocation releases the job"
+    );
+    assert!(!s.stats(T0 + 5, 60).unwrap().queue_paused);
+    s.set_queue_paused(true).unwrap();
+    assert!(s.stats(T0 + 5, 60).unwrap().queue_paused);
+    let (w2, _) = worker(&s, "w2");
+    assert!(s.claim(&w2, T0 + 6).unwrap().is_none());
+    s.set_queue_paused(false).unwrap();
+    assert!(!s.stats(T0 + 6, 60).unwrap().queue_paused);
+    assert!(s.claim(&w2, T0 + 7).unwrap().is_some());
+}
+
+#[test]
+fn enrollment_tokens_are_single_use_and_expire() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let e = s.create_enrollment_token("x", 60, T0).unwrap();
+    assert!(s.register_worker(&e, "a", "p", "v", T0 + 1).is_ok());
+    assert!(matches!(
+        s.register_worker(&e, "b", "p", "v", T0 + 2),
+        Err(StoreError::Unauthorized)
+    ));
+    let e2 = s.create_enrollment_token("y", 60, T0).unwrap();
+    assert!(matches!(
+        s.register_worker(&e2, "c", "p", "v", T0 + 61),
+        Err(StoreError::Unauthorized)
+    ));
+}
+
+#[test]
+fn same_source_id_is_reused_not_republished() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/one\nhttps://mirror.example/one",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w");
+    let dir = tempfile::tempdir().unwrap();
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    let mut req = complete_req(&a, &"c".repeat(64));
+    req.source_id = Some("btih:abc".into());
+    s.complete(&w, &req, dir.path(), T0 + 1).unwrap();
+    let b = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
+    let (_, stop) = s
+        .heartbeat(
+            &w,
+            &b.assignment_id,
+            &b.lease_token,
+            &ProgressReport::default(),
+            Some("btih:abc"),
+            T0 + 3,
+        )
+        .unwrap();
+    assert_eq!(stop, Some(StopReason::AlreadyAvailable));
+    assert_eq!(s.job(&b.job_id).unwrap().state, "reused");
+    let st = s.stats(T0 + 3, 300).unwrap();
+    assert_eq!(st.jobs_reused, 1);
+    assert_eq!(st.jobs_completed, 1);
+    assert_eq!(st.estimated_bytes_saved, 10);
+}
+
+#[test]
+fn rejects_invalid_completion_data() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/z", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = complete_req(&a, &"d".repeat(64));
+    bad.nzb_xml = "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><nzb/>".into();
+    assert!(matches!(
+        s.complete(&w, &bad, dir.path(), T0),
+        Err(StoreError::Invalid(_))
+    ));
+    let bad2 = complete_req(&a, "not-a-hash");
+    assert!(matches!(
+        s.complete(&w, &bad2, dir.path(), T0),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn imported_nzbs_need_review_before_reuse() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = s
+        .import_nzb(
+            &nzb_xml("imp"),
+            "indexer",
+            Some("mock"),
+            "probable",
+            dir.path(),
+            T0,
+        )
+        .unwrap();
+    let rows = s.catalog(None, None, 10).unwrap();
+    assert_eq!(rows[0].nzb_id, id);
+    assert_eq!(rows[0].confidence, "probable");
+    assert!(s.find_confirmed(&"f".repeat(64), 10).unwrap().is_none());
+    // confirming requires a verified hash
+    assert!(matches!(
+        s.review_catalog(rows[0].id, true, None, T0),
+        Err(StoreError::Invalid(_))
+    ));
+    s.review_catalog(rows[0].id, true, Some(&"f".repeat(64)), T0)
+        .unwrap();
+    assert!(s.find_confirmed(&"f".repeat(64), 10).unwrap().is_some());
+    assert!(
+        s.import_nzb(
+            &nzb_xml("x"),
+            "local_generated",
+            None,
+            "confirmed",
+            dir.path(),
+            T0
+        )
+        .is_err(),
+        "cannot fake provenance"
+    );
+    assert_eq!(s.stats(T0, 300).unwrap().nzbs_imported, 1);
+}
+
+#[test]
+fn revoking_on_last_attempt_fails_the_job() {
+    let s = Store::open_in_memory(QueueSettings {
+        lease_secs: 100,
+        heartbeat_secs: 30,
+        max_attempts: 1,
+    })
+    .unwrap();
+    s.import_links("https://hoster.example/last", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    s.revoke_worker(&w, T0 + 1).unwrap();
+    assert_eq!(
+        s.job(&a.job_id).unwrap().state,
+        "failed",
+        "no job stuck in retrying without attempts"
+    );
+}
+
+#[test]
+fn delete_job_keeps_catalog_and_frees_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    s.import_links("https://hoster.example/1\nhttps://hoster.example/2", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    // in progress: must be cancelled first
+    assert!(matches!(
+        s.delete_job(&a.job_id, T0 + 1),
+        Err(StoreError::Invalid(_))
+    ));
+    s.complete(&w, &complete_req(&a, &"ab".repeat(32)), dir.path(), T0 + 2)
+        .unwrap();
+    s.delete_job(&a.job_id, T0 + 3).unwrap();
+    assert!(matches!(
+        s.delete_job(&a.job_id, T0 + 4),
+        Err(StoreError::NotFound)
+    ));
+    let cat = s.catalog(None, None, 10).unwrap();
+    assert_eq!(cat.len(), 1, "published content stays in the catalog");
+    assert!(cat[0].job_id.is_none());
+    // a pending job can be deleted too
+    let other = s.list_jobs(None, None, 10, 0).unwrap();
+    assert_eq!(other.len(), 1);
+    s.delete_job(&other[0].id, T0 + 5).unwrap();
+    // both links can be imported again
+    let r = s
+        .import_links(
+            "https://hoster.example/1\nhttps://hoster.example/2",
+            0,
+            T0 + 6,
+        )
+        .unwrap();
+    assert_eq!(r.added, 2);
+}
+
+#[test]
+fn typed_import_completion_and_edits() {
+    use reborn_coordinator::media::{Kind, MediaMeta};
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let r = s
+        .import_typed(
+            "tmdb,temporada,episodio,enlace,prioridad,calidad,audio\n\
+             1399,1,3,https://hoster.example/got,3,1080p,\"spa, eng\"\n\
+             1399,1,https://hoster.example/bad,0,1080p,spa\n",
+            Kind::Series,
+            T0,
+        )
+        .unwrap();
+    assert_eq!((r.added, r.invalid), (1, 1));
+    assert_eq!(r.rejected[0].line, 3);
+    s.import_typed(
+        "78,https://hoster.example/blade,0,2160p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    let show = s
+        .list_jobs_in(None, None, Some(Kind::Series), 10, 0)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(show.kind, Some(Kind::Series));
+    assert_eq!(
+        (show.tmdb_id, show.season, show.episode),
+        (Some(1399), Some(1), Some(3))
+    );
+    assert_eq!(show.priority, 3);
+    assert_eq!(show.audio.as_deref(), Some("spa, eng"));
+    assert_eq!(
+        s.list_jobs_in(None, None, Some(Kind::Movie), 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // the catalog entry takes what the job is
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    assert_eq!(a.job_id, show.id, "higher priority first");
+    s.complete(&w, &complete_req(&a, &"cd".repeat(32)), dir.path(), T0 + 1)
+        .unwrap();
+    let cat = s.catalog_in(None, None, Some(Kind::Series), 10).unwrap();
+    assert_eq!(cat.len(), 1);
+    assert_eq!(
+        (cat[0].tmdb_id, cat[0].season, cat[0].episode),
+        (Some(1399), Some(1), Some(3))
+    );
+    assert_eq!(cat[0].quality.as_deref(), Some("1080p"));
+
+    // edits are validated and reach the catalog entries
+    let edit = MediaMeta {
+        kind: Kind::Series,
+        tmdb_id: 1399,
+        season: Some(1),
+        episode: Some(4),
+        quality: "720p".into(),
+        audio: "spa".into(),
+    };
+    s.set_job_meta(&show.id, edit.clone(), T0 + 2).unwrap();
+    let cat = s.catalog_in(None, None, Some(Kind::Series), 10).unwrap();
+    assert_eq!(
+        (cat[0].episode, cat[0].quality.as_deref()),
+        (Some(4), Some("720p"))
+    );
+    let no_season = MediaMeta {
+        season: None,
+        ..edit.clone()
+    };
+    assert!(matches!(
+        s.set_job_meta(&show.id, no_season, T0 + 3),
+        Err(StoreError::Invalid(_))
+    ));
+    s.set_catalog_meta(
+        cat[0].id,
+        MediaMeta {
+            kind: Kind::Movie,
+            ..edit.clone()
+        },
+    )
+    .unwrap();
+    let moved = s.catalog_in(None, None, Some(Kind::Movie), 10).unwrap();
+    assert_eq!(moved[0].season, None, "films have no season");
+    assert!(matches!(
+        s.set_job_meta("nope", edit, T0),
+        Err(StoreError::NotFound)
+    ));
+}
+
+#[test]
+fn pagination_and_bulk_actions() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let films: String = (1..=25)
+        .map(|i| format!("{i},https://hoster.example/f{i},0,1080p,spa\n"))
+        .collect();
+    assert_eq!(s.import_typed(&films, Kind::Movie, T0).unwrap().added, 25);
+    s.import_typed(
+        "99,1,1,https://hoster.example/s1,0,720p,spa",
+        Kind::Series,
+        T0,
+    )
+    .unwrap();
+    let movies = JobFilter {
+        kind: Some(Kind::Movie),
+        ..Default::default()
+    };
+    let (page, total) = s.jobs_page(&movies, 10, 20).unwrap();
+    assert_eq!((page.len(), total), (5, 25));
+    let (all, total) = s.jobs_page(&JobFilter::default(), 1000, 0).unwrap();
+    assert_eq!((all.len(), total), (26, 26));
+
+    // one film in progress: "delete all films" skips it
+    let (w, _) = worker(&s, "w");
+    let running = s.claim(&w, T0 + 1).unwrap().unwrap().assignment.job_id;
+    let r = s
+        .bulk_jobs(
+            &JobSelection::Filter(movies.clone()),
+            BulkAction::Delete,
+            T0 + 2,
+        )
+        .unwrap();
+    assert_eq!(
+        r,
+        BulkReport {
+            done: 24,
+            skipped: 1
+        }
+    );
+    assert_eq!(s.jobs_page(&movies, 10, 0).unwrap().1, 1);
+    assert_eq!(s.job(&running).unwrap().state, "assigned");
+
+    // by ids: cancel then retry, priority
+    let series = s
+        .jobs_page(
+            &JobFilter {
+                kind: Some(Kind::Series),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .unwrap()
+        .0;
+    let ids = JobSelection::Ids(vec![series[0].id.clone(), "nope".into()]);
+    assert_eq!(
+        s.bulk_jobs(&ids, BulkAction::Cancel, T0 + 3).unwrap(),
+        BulkReport {
+            done: 1,
+            skipped: 1
+        }
+    );
+    s.bulk_jobs(&ids, BulkAction::Retry, T0 + 4).unwrap();
+    s.bulk_jobs(&ids, BulkAction::Priority(7), T0 + 5).unwrap();
+    let j = s.job(&series[0].id).unwrap();
+    assert_eq!((j.state.as_str(), j.priority), ("pending", 7));
+}
+
+#[test]
+fn new_content_goes_before_repeated_content() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // two links of the same film (the 2160p one with more priority) and an episode
+    s.import_typed(
+        "78,https://hoster.example/br-1080,0,1080p,spa\n78,https://hoster.example/br-2160,5,2160p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    s.import_typed(
+        "1399,1,3,https://hoster.example/got,0,720p,spa",
+        Kind::Series,
+        T0,
+    )
+    .unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w2, _) = worker(&s, "w2");
+    let (w3, _) = worker(&s, "w3");
+    let link = |id: &str| s.job(id).unwrap().link;
+    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    assert_eq!(
+        link(&a.job_id),
+        "https://hoster.example/br-2160",
+        "priority"
+    );
+    let by_link = |l: &str| s.list_jobs(None, Some(l), 10, 0).unwrap().pop().unwrap();
+    assert!(by_link("br-1080").repeated, "same film is being uploaded");
+    assert!(!by_link("got").repeated);
+    // the episode is new content: it goes before the repeated film
+    let b = s.claim(&w2, T0 + 1).unwrap().unwrap().assignment;
+    assert_eq!(link(&b.job_id), "https://hoster.example/got");
+    // with nothing new left, the repeated one is uploaded too
+    let c = s.claim(&w3, T0 + 2).unwrap().unwrap().assignment;
+    assert_eq!(link(&c.job_id), "https://hoster.example/br-1080");
+    s.complete(&w1, &complete_req(&a, &"ab".repeat(32)), dir.path(), T0 + 3)
+        .unwrap();
+    // importing it again: added and counted as repeated; a new film imported
+    // later still goes first
+    let r = s
+        .import_typed(
+            "78,https://hoster.example/br-720,9,720p,spa\n550,https://hoster.example/fight,0,1080p,spa",
+            Kind::Movie,
+            T0 + 4,
+        )
+        .unwrap();
+    assert_eq!((r.added, r.existing), (2, 1));
+    let d = s.claim(&w1, T0 + 5).unwrap().unwrap().assignment;
+    assert_eq!(link(&d.job_id), "https://hoster.example/fight");
+    assert!(by_link("br-720").repeated);
+    assert_eq!(
+        by_link("br-720").state,
+        "pending",
+        "not skipped, just later"
+    );
+}
+
+#[test]
+fn binary_dedup_two_phase_reuses_different_origin_link() {
+    use reborn_coordinator::media::Kind;
+    use reborn_protocol::{DuplicateCheckFile, DuplicateCheckRequest, DuplicateStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    // Two completely different links and even different TMDB ids pointing to the same binary.
+    s.import_typed(
+        "100,https://host-a.example/movie-a,5,1080p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    s.import_typed(
+        "200,https://host-b.example/movie-b,0,1080p,spa",
+        Kind::Movie,
+        T0 + 1,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w1");
+
+    // Complete job 1 with a sample_hash.
+    let a1 = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
+    let sample_a = "11".repeat(32);
+    let mut req1 = complete_req(&a1, &"aa".repeat(32));
+    req1.files[0].size = 500_000;
+    req1.files[0].sample_hash = Some(sample_a.clone());
+    let nzb1 = s.complete(&w, &req1, dir.path(), T0 + 3).unwrap();
+
+    // Claim job 2.
+    let a2 = s.claim(&w, T0 + 4).unwrap().unwrap().assignment;
+
+    // Phase 1 with non-matching size -> Unique immediately.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_001,
+                    sample_hash: None,
+                }],
+            },
+            T0 + 5,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+
+    // Phase 1 with matching size -> NeedSamples.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_000,
+                    sample_hash: None,
+                }],
+            },
+            T0 + 5,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::NeedSamples);
+
+    // Phase 2 with same size but different sample_hash -> Unique (size collision).
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_000,
+                    sample_hash: Some("22".repeat(32)),
+                }],
+            },
+            T0 + 5,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+
+    // Phase 2 with matching (size, sample_hash) -> Reused.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_000,
+                    sample_hash: Some(sample_a),
+                }],
+            },
+            T0 + 6,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Reused);
+
+    let j2 = s.job(&a2.job_id).unwrap();
+    assert_eq!(j2.state, "reused");
+    assert_eq!(j2.nzb_id.as_deref(), Some(nzb1.as_str()));
+    // TMDB mismatch was logged as informational without blocking dedup.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mismatch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'reused_tmdb_mismatch'",
+            [&a2.job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mismatch_count, 1);
+}
+
+#[test]
+fn binary_dedup_multifile_and_unavailable_nzb() {
+    use reborn_protocol::{DuplicateCheckFile, DuplicateCheckRequest, DuplicateStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    s.import_links(
+        "https://host-a.example/pack1\nhttps://host-b.example/pack2\nhttps://host-c.example/pack3",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w1");
+
+    // Complete a 2-file job.
+    let a1 = s.claim(&w, T0 + 1).unwrap().unwrap().assignment;
+    let xml = r#"<nzb><file poster="p" date="1" subject="&quot;f1.bin&quot; (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="100" number="1">m1@x.invalid</segment></segments></file><file poster="p" date="1" subject="&quot;f2.bin&quot; (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="200" number="1">m2@x.invalid</segment></segments></file></nzb>"#;
+    let h1 = "33".repeat(32);
+    let h2 = "44".repeat(32);
+    let nzb1 = s
+        .complete(
+            &w,
+            &CompleteRequest {
+                assignment_id: a1.assignment_id.clone(),
+                lease_token: a1.lease_token.clone(),
+                nzb_xml: xml.into(),
+                files: vec![
+                    CompletedFile {
+                        original_name: "f1.bin".into(),
+                        publish_name: "f1.bin".into(),
+                        size: 300_000,
+                        sha256: "a1".repeat(32),
+                        sample_hash: Some(h1.clone()),
+                        original_path: vec![],
+                        media_info: None,
+                    },
+                    CompletedFile {
+                        original_name: "f2.bin".into(),
+                        publish_name: "f2.bin".into(),
+                        size: 400_000,
+                        sha256: "b2".repeat(32),
+                        sample_hash: Some(h2.clone()),
+                        original_path: vec![],
+                        media_info: None,
+                    },
+                ],
+                source_id: None,
+                bytes_downloaded: 700_000,
+                bytes_uploaded: 700_000,
+                verification: None,
+            },
+            dir.path(),
+            T0 + 2,
+        )
+        .unwrap();
+
+    // Job 2 with only 1 of the 2 files must NOT reuse the 2-file NZB.
+    let a2 = s.claim(&w, T0 + 3).unwrap().unwrap().assignment;
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 300_000,
+                    sample_hash: Some(h1.clone()),
+                }],
+            },
+            T0 + 4,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+
+    // Job 2 with both files (in reverse order) MUST reuse the 2-file NZB.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![
+                    DuplicateCheckFile {
+                        size: 400_000,
+                        sample_hash: Some(h2.clone()),
+                    },
+                    DuplicateCheckFile {
+                        size: 300_000,
+                        sample_hash: Some(h1.clone()),
+                    },
+                ],
+            },
+            T0 + 4,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Reused);
+    assert_eq!(
+        s.job(&a2.job_id).unwrap().nzb_id.as_deref(),
+        Some(nzb1.as_str())
+    );
+
+    // Mark nzb1 unavailable: job 3 must NOT match it.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE nzbs SET state = 'unavailable' WHERE id = ?1",
+        [&nzb1],
+    )
+    .unwrap();
+    let a3 = s.claim(&w, T0 + 6).unwrap().unwrap().assignment;
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a3.assignment_id.clone(),
+                lease_token: a3.lease_token.clone(),
+                files: vec![
+                    DuplicateCheckFile {
+                        size: 300_000,
+                        sample_hash: None,
+                    },
+                    DuplicateCheckFile {
+                        size: 400_000,
+                        sample_hash: None,
+                    },
+                ],
+            },
+            T0 + 7,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+}
+
+#[test]
+fn catalog_pages_by_title_and_films_are_not_buried_by_episodes() {
+    use reborn_coordinator::media::{Kind, MediaMeta};
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let add = |n: i64, meta: MediaMeta| {
+        s.import_nzb(
+            &nzb_xml(&format!("t{n}")),
+            "indexer",
+            None,
+            "probable",
+            dir.path(),
+            T0 + n,
+        )
+        .unwrap();
+        let id = s
+            .catalog(None, None, 1000)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.published_at == T0 + n)
+            .unwrap()
+            .id;
+        s.set_catalog_meta(id, meta).unwrap();
+    };
+    let film = MediaMeta {
+        kind: Kind::Movie,
+        tmdb_id: 10,
+        season: None,
+        episode: None,
+        quality: "1080p".into(),
+        audio: "spa".into(),
+    };
+    let episode = |tmdb_id: i64, episode: i64| MediaMeta {
+        kind: Kind::Series,
+        tmdb_id,
+        season: Some(1),
+        episode: Some(episode),
+        ..film.clone()
+    };
+    // An old film, then more episodes than a page holds.
+    add(0, film.clone());
+    for e in 1..=3 {
+        add(e, episode(20, e));
+    }
+    for e in 1..=2 {
+        add(3 + e, episode(21, e));
+    }
+    let all = CatalogFilter::default();
+
+    // Two titles per page: both series first (5 files), the film after.
+    let (rows, total) = s.catalog_titles(&all, 2, 0).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(rows.len(), 5, "every file of the page's titles");
+    assert!(rows.iter().all(|r| r.kind == Some(Kind::Series)));
+    assert_eq!(rows[0].tmdb_id, Some(21), "newest title first");
+    let (rows, _) = s.catalog_titles(&all, 2, 2).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.tmdb_id).collect::<Vec<_>>(),
+        [Some(10)]
+    );
+
+    // Films are filtered by the server, so newer episodes cannot hide them.
+    let films = CatalogFilter {
+        kind: Some(Kind::Movie),
+        ..all.clone()
+    };
+    let (rows, total) = s.catalog_titles(&films, 1, 0).unwrap();
+    assert_eq!((rows.len(), total), (1, 1));
+    assert_eq!(rows[0].tmdb_id, Some(10));
+
+    // Search by TMDB id, and replica status (never checked = "unchecked").
+    let by_id = CatalogFilter {
+        search: Some("20".into()),
+        ..all.clone()
+    };
+    let (rows, total) = s.catalog_titles(&by_id, 10, 0).unwrap();
+    assert_eq!((rows.len(), total), (3, 1));
+    // Same status the panel shows: the NZB's replica summary, else "unchecked".
+    let film_nzb = s.catalog_titles(&films, 1, 0).unwrap().0[0].nzb_id.clone();
+    let status = s
+        .nzb_replica_summaries(std::slice::from_ref(&film_nzb))
+        .unwrap()
+        .get(&film_nzb)
+        .map_or("unchecked".to_string(), |r| r.status.clone());
+    let same = CatalogFilter {
+        replica: Some(status),
+        ..all.clone()
+    };
+    assert_eq!(s.catalog_titles(&same, 10, 0).unwrap().1, 3);
+    let verified = CatalogFilter {
+        replica: Some("verified".into()),
+        ..all
+    };
+    let (rows, total) = s.catalog_titles(&verified, 10, 0).unwrap();
+    assert!(rows.is_empty() && total == 0);
+}

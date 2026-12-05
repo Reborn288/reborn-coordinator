@@ -1,0 +1,10 @@
+{
+  "name": "reborn-coordinator",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "build:admin": "pnpm --filter @reborn/admin build",
+    "typecheck": "pnpm -r typecheck"
+  }
+}

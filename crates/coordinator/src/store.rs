@@ -1,0 +1,3747 @@
+//! Coordinator persistence and queue logic (SQLite, WAL).
+//!
+//! Every method takes `now` (unix seconds) so lease behaviour is testable.
+//!
+//! Guarantees enforced by the database itself:
+//! * `jobs.normalized_link` is UNIQUE → a link is queued once.
+//! * a partial UNIQUE index allows at most **one active assignment per job**
+//!   (`assignments(job_id) WHERE state = 'active'`), so two workers can never
+//!   hold a valid assignment for the same job, even under concurrency.
+//! * assignment-scoped writes check `assignment_id + lease token hash +
+//!   state = active + not expired` in the same transaction (fencing).
+
+use crate::media::{self, Kind, MediaMeta, Problem};
+use reborn_core::ids::random_token;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite_migration::{M, Migrations};
+use serde::Serialize;
+use sha2::Digest;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const MIGRATIONS: &[&str] = &[
+    r#"
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    link TEXT NOT NULL,
+    normalized_link TEXT NOT NULL UNIQUE,
+    source_id TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK (state IN ('pending','resolving','searching','awaiting_verification','assigned',
+        'running','paused','retrying','reused','completed','failed','cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    last_error TEXT,
+    worker_id TEXT,
+    nzb_id TEXT,
+    bytes_total INTEGER NOT NULL DEFAULT 0,
+    bytes_confirmed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+CREATE INDEX jobs_queue ON jobs(state, priority DESC, created_at);
+CREATE INDEX jobs_source ON jobs(source_id);
+CREATE TABLE workers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    platform TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    status_detail TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    last_seen INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+    bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+    jobs_completed INTEGER NOT NULL DEFAULT 0,
+    jobs_failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE enrollment_tokens (
+    token_hash TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    worker_id TEXT
+);
+CREATE TABLE assignments (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    worker_id TEXT NOT NULL REFERENCES workers(id),
+    lease_token_hash TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active','completed','failed','expired','cancelled','released')),
+    assigned_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_heartbeat INTEGER,
+    ended_at INTEGER
+);
+CREATE UNIQUE INDEX one_active_assignment_per_job ON assignments(job_id) WHERE state = 'active';
+CREATE INDEX assignments_expiry ON assignments(state, expires_at);
+CREATE TABLE nzbs (
+    id TEXT PRIMARY KEY,
+    job_id TEXT,
+    provenance TEXT NOT NULL CHECK (provenance IN ('local_generated','indexer','manual_import')),
+    state TEXT NOT NULL CHECK (state IN ('partial','complete','verified','unavailable')),
+    indexer TEXT,
+    size INTEGER NOT NULL,
+    xml_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE catalog_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT,
+    nzb_id TEXT NOT NULL REFERENCES nzbs(id),
+    original_name TEXT NOT NULL,
+    publish_name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT,
+    provenance TEXT NOT NULL,
+    confidence TEXT NOT NULL CHECK (confidence IN ('confirmed','probable','unverified')),
+    worker_id TEXT,
+    published_at INTEGER NOT NULL,
+    last_verified_at INTEGER
+);
+CREATE INDEX catalog_sha ON catalog_files(sha256, size);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    job_id TEXT,
+    worker_id TEXT,
+    kind TEXT NOT NULL,
+    detail TEXT
+);
+CREATE TABLE admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    csrf TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+"#,
+    // What each link is: film or series episode, TMDB id, quality and audio.
+    r#"
+ALTER TABLE jobs ADD COLUMN kind TEXT CHECK (kind IN ('movie','series'));
+ALTER TABLE jobs ADD COLUMN tmdb_id INTEGER;
+ALTER TABLE jobs ADD COLUMN season INTEGER;
+ALTER TABLE jobs ADD COLUMN episode INTEGER;
+ALTER TABLE jobs ADD COLUMN quality TEXT;
+ALTER TABLE jobs ADD COLUMN audio TEXT;
+ALTER TABLE catalog_files ADD COLUMN kind TEXT CHECK (kind IN ('movie','series'));
+ALTER TABLE catalog_files ADD COLUMN tmdb_id INTEGER;
+ALTER TABLE catalog_files ADD COLUMN season INTEGER;
+ALTER TABLE catalog_files ADD COLUMN episode INTEGER;
+ALTER TABLE catalog_files ADD COLUMN quality TEXT;
+ALTER TABLE catalog_files ADD COLUMN audio TEXT;
+CREATE INDEX jobs_kind ON jobs(kind, tmdb_id, season, episode);
+CREATE INDEX catalog_kind ON catalog_files(kind, tmdb_id, season, episode);
+"#,
+    // Paging the jobs list (newest first) without sorting the whole table.
+    r#"
+CREATE INDEX jobs_created ON jobs(created_at);
+CREATE INDEX jobs_kind_created ON jobs(kind, created_at);
+CREATE INDEX jobs_state_created ON jobs(state, created_at);
+"#,
+    r#"
+CREATE TABLE external_nzb_jobs (
+    guid TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','stored','sending','sent','failed','uncertain')),
+    nzb_id TEXT REFERENCES nzbs(id) ON DELETE SET NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    telegram_message_id INTEGER,
+    retry_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE external_nzb_media (
+    guid TEXT NOT NULL REFERENCES external_nzb_jobs(guid) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    tmdb_id INTEGER NOT NULL,
+    season INTEGER,
+    episode INTEGER,
+    quality TEXT NOT NULL,
+    audio TEXT NOT NULL
+);
+CREATE UNIQUE INDEX external_nzb_media_identity
+    ON external_nzb_media(guid,kind,tmdb_id,COALESCE(season,-1),COALESCE(episode,-1),quality,audio);
+CREATE INDEX external_nzb_queue ON external_nzb_jobs(state,created_at,guid);
+CREATE INDEX external_nzb_recent ON external_nzb_jobs(created_at,guid);
+"#,
+    // Community view (D31): the nick each worker chooses (`nick_key` is its
+    // lowercase form and groups the computers of one collaborator), the
+    // upload speed measured between heartbeats, and a display title per job
+    // (the main file name the worker reports).
+    r#"
+ALTER TABLE workers ADD COLUMN nick TEXT;
+ALTER TABLE workers ADD COLUMN nick_key TEXT;
+-- NULL = no figure yet (also for uploads already running when upgrading)
+ALTER TABLE assignments ADD COLUMN hb_bytes_uploaded INTEGER;
+ALTER TABLE assignments ADD COLUMN upload_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN title TEXT;
+CREATE INDEX jobs_completed_at ON jobs(state, completed_at);
+CREATE INDEX catalog_job ON catalog_files(job_id);
+"#,
+    // TMDB cache (see `crate::tmdb`): one row per film/series and per episode.
+    r#"
+CREATE TABLE tmdb_meta (
+    kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+    tmdb_id INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','not_found','error')),
+    title TEXT,
+    year INTEGER,
+    overview TEXT,
+    poster_path TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL,
+    retry_at INTEGER,
+    PRIMARY KEY (kind, tmdb_id)
+);
+CREATE TABLE tmdb_episode (
+    tmdb_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    episode INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','not_found','error')),
+    name TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL,
+    retry_at INTEGER,
+    PRIMARY KEY (tmdb_id, season, episode)
+);
+CREATE INDEX catalog_published ON catalog_files(published_at);
+"#,
+    // Failed links get more rounds once the rest of the queue is done
+    // (see `Store::start_retry_round`).
+    r#"
+ALTER TABLE jobs ADD COLUMN rounds INTEGER NOT NULL DEFAULT 0;
+"#,
+    // Media identification, Palantir normalized_name, streaming probe metadata
+    // and persistent catalog audit log (`catalog_events`).
+    r#"
+ALTER TABLE catalog_files ADD COLUMN normalized_name TEXT;
+ALTER TABLE catalog_files ADD COLUMN media_info_json TEXT;
+ALTER TABLE catalog_files ADD COLUMN original_path_json TEXT;
+ALTER TABLE catalog_files ADD COLUMN duration_secs INTEGER;
+ALTER TABLE catalog_files ADD COLUMN match_source TEXT;
+ALTER TABLE catalog_files ADD COLUMN match_status TEXT NOT NULL DEFAULT 'confirmed';
+ALTER TABLE catalog_files ADD COLUMN warnings_json TEXT;
+ALTER TABLE tmdb_meta ADD COLUMN runtime_mins INTEGER;
+CREATE TABLE catalog_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    catalog_file_id INTEGER REFERENCES catalog_files(id) ON DELETE SET NULL,
+    nzb_id TEXT,
+    event_type TEXT NOT NULL,
+    original_name TEXT,
+    normalized_name TEXT,
+    match_source TEXT,
+    detail TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX catalog_events_file ON catalog_events(catalog_file_id);
+CREATE INDEX catalog_events_nzb ON catalog_events(nzb_id);
+CREATE INDEX catalog_pending_norm ON catalog_files(id) WHERE normalized_name IS NULL;
+"#,
+    // Optional replica verification across reference Usenet backbones
+    // (`nzb_replicas`) and worker post-upload verification telemetry on `nzbs`.
+    r#"
+CREATE TABLE nzb_replicas (
+    nzb_id TEXT NOT NULL REFERENCES nzbs(id) ON DELETE CASCADE,
+    account_label TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','ok','incomplete','corrupt','missing')),
+    segments_total INTEGER NOT NULL DEFAULT 0,
+    segments_present INTEGER NOT NULL DEFAULT 0,
+    bodies_sampled INTEGER NOT NULL DEFAULT 0,
+    bodies_ok INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER,
+    next_check_at INTEGER,
+    last_error TEXT,
+    first_failed_at INTEGER,
+    check_duration_ms INTEGER,
+    missing_json TEXT,
+    PRIMARY KEY (nzb_id, account_label)
+);
+CREATE INDEX nzb_replicas_next_check ON nzb_replicas(next_check_at);
+ALTER TABLE nzbs ADD COLUMN worker_checked INTEGER;
+ALTER TABLE nzbs ADD COLUMN worker_not_propagated INTEGER;
+ALTER TABLE nzbs ADD COLUMN worker_cross_server INTEGER;
+ALTER TABLE nzbs ADD COLUMN worker_check_ms INTEGER;
+"#,
+    // Distributed Omicron checks and private spool fingerprints.
+    r#"
+ALTER TABLE jobs ADD COLUMN replica_generation INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX assignments_worker_job ON assignments(worker_id, job_id);
+-- Legacy verified rows may have been checked on a different backbone.
+UPDATE nzbs SET state = 'complete' WHERE state = 'verified';
+-- Keep historic account checks and worker telemetry for existing databases.
+ALTER TABLE assignments ADD COLUMN completed_nzb_id TEXT;
+
+CREATE TABLE replica_checks (
+    nzb_id TEXT PRIMARY KEY REFERENCES nzbs(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    -- Non-NULL until the planner has materialized the first tasks or the next
+    -- maintenance sample. NULL means the current round has tasks or is closed.
+    plan_at INTEGER,
+    version INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    present INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER,
+    force_full INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX replica_plan_due ON replica_checks(plan_at, nzb_id)
+    WHERE plan_at IS NOT NULL AND (status != 'verified' OR force_full = 1);
+CREATE INDEX replica_maintenance_due ON replica_checks(plan_at, nzb_id)
+    WHERE plan_at IS NOT NULL AND status = 'verified' AND force_full = 0;
+INSERT INTO replica_checks(nzb_id, status, plan_at)
+    SELECT id, CASE state WHEN 'unavailable' THEN 'unavailable' ELSE 'pending' END,
+           CASE state WHEN 'complete' THEN created_at + 3600 END
+    FROM nzbs WHERE state IN ('complete', 'unavailable');
+
+CREATE TABLE replica_shards (
+    id INTEGER PRIMARY KEY,
+    nzb_id TEXT NOT NULL REFERENCES replica_checks(nzb_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    first_segment INTEGER NOT NULL,
+    segments BLOB NOT NULL,
+    segment_count INTEGER NOT NULL,
+    bodies TEXT NOT NULL
+);
+CREATE INDEX replica_shards_nzb ON replica_shards(nzb_id, version);
+
+CREATE TABLE replica_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shard_id INTEGER NOT NULL REFERENCES replica_shards(id) ON DELETE CASCADE,
+    first_idx INTEGER NOT NULL,
+    end_idx INTEGER NOT NULL,
+    subset TEXT,
+    maintenance INTEGER NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'primary',
+    due_at INTEGER NOT NULL,
+    available_at INTEGER,
+    checker TEXT,
+    account_id TEXT,
+    token_hash TEXT,
+    primary_checker TEXT,
+    primary_bad TEXT,
+    audit_checker TEXT,
+    audit_bad TEXT,
+    present INTEGER NOT NULL DEFAULT 0,
+    bad_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX replica_tasks_due ON replica_tasks(available_at, id) WHERE available_at IS NOT NULL;
+CREATE INDEX replica_tasks_shard ON replica_tasks(shard_id);
+CREATE INDEX replica_tasks_checker ON replica_tasks(checker, available_at) WHERE checker IS NOT NULL;
+
+CREATE TABLE replica_reports (
+    id INTEGER PRIMARY KEY,
+    task_id INTEGER NOT NULL,
+    nzb_id TEXT NOT NULL REFERENCES replica_checks(nzb_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    first_segment INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    first_idx INTEGER NOT NULL,
+    end_idx INTEGER NOT NULL,
+    subset TEXT,
+    checker TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    checked_at INTEGER NOT NULL,
+    segments_present INTEGER NOT NULL,
+    segments_total INTEGER NOT NULL,
+    bodies_ok INTEGER NOT NULL,
+    bodies_sampled INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    elapsed_ms INTEGER NOT NULL
+);
+CREATE INDEX replica_reports_nzb ON replica_reports(nzb_id, version, id DESC);
+
+CREATE TABLE replica_peers (
+    worker_id TEXT PRIMARY KEY,
+    seen_at INTEGER NOT NULL
+);
+CREATE TABLE replica_fingerprints (
+    worker_id TEXT NOT NULL REFERENCES replica_peers(worker_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    measured_at INTEGER NOT NULL,
+    high TEXT NOT NULL,
+    rates TEXT NOT NULL,
+    known INTEGER NOT NULL,
+    capacity INTEGER NOT NULL,
+    spool TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (worker_id, account_id)
+);
+CREATE INDEX replica_fingerprints_spool ON replica_fingerprints(spool, measured_at, worker_id);
+"#,
+    // Fast pre-upload binary deduplication across different links/providers:
+    // 3-window sample hash indexed alongside exact byte size, plus index on
+    // `catalog_files(nzb_id)` for O(log N) multi-file NZB verification.
+    r#"
+ALTER TABLE catalog_files ADD COLUMN sample_hash TEXT;
+CREATE INDEX catalog_size_sample ON catalog_files(size, sample_hash)
+    WHERE sample_hash IS NOT NULL;
+CREATE INDEX catalog_nzb ON catalog_files(nzb_id);
+"#,
+    // Recent per-worker upload speed carried over from completed assignments
+    // so fast small files (finishing before the first heartbeat) still count
+    // toward live community speed while the worker is actively uploading.
+    r#"
+ALTER TABLE workers ADD COLUMN last_upload_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN last_upload_bps_at INTEGER;
+"#,
+    // Public catalog lists: full TMDB dates for "new releases" (`dated_at`
+    // NULL = cached before dates were kept; the TMDB filler sweeps those
+    // again) and anonymous daily NZB download counts for "popular".
+    r#"
+ALTER TABLE tmdb_meta ADD COLUMN release_date TEXT;
+ALTER TABLE tmdb_meta ADD COLUMN dated_at INTEGER;
+ALTER TABLE tmdb_episode ADD COLUMN air_date TEXT;
+ALTER TABLE tmdb_episode ADD COLUMN dated_at INTEGER;
+CREATE TABLE nzb_grabs (
+    nzb_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    grabs INTEGER NOT NULL,
+    PRIMARY KEY (nzb_id, day)
+) WITHOUT ROWID;
+CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
+"#,
+];
+
+mod catalog_titles;
+mod external_nzb;
+mod public_catalog;
+mod public_lists;
+mod replica;
+mod replica_tasks;
+mod rounds;
+mod spools;
+mod tmdb;
+pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
+pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
+pub use public_catalog::{PublicItem, PublicQuery};
+pub use public_lists::{
+    GRAB_RETENTION_DAYS, ListEntry, ListKind, ListQuery, POPULAR_DAYS, day_of as public_day,
+};
+pub use replica::{
+    MAX_REPLICA_ACCOUNTS, ReplicaAccount, ReplicaAccountInput, ReplicaAccountTestInput,
+};
+pub use replica_tasks::{
+    NzbReplicaSummary, ReplicaLease, ReplicaPlan, ReplicaShard, enqueue_replica,
+};
+pub use rounds::MAX_ROUNDS;
+pub(crate) use spools::FALLBACK;
+pub use tmdb::{MediaKey, WorkerActivity};
+
+/// Setting that hides the community view from workers (absent = shown).
+pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
+/// Setting that sets the minimum worker version allowed to claim new jobs.
+pub const KEY_MIN_WORKER_VERSION: &str = "min_worker_version";
+/// Ranking entries returned (the requester's own entry is added if lower).
+pub const RANKING_LIMIT: usize = 50;
+/// Online collaborators returned.
+pub const ONLINE_LIMIT: usize = 100;
+/// Latest completed jobs returned.
+pub const RECENT_LIMIT: usize = 8;
+/// Longest job title kept (characters).
+const MAX_TITLE_CHARS: usize = 200;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("migration: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
+    #[error("not found")]
+    NotFound,
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("lease invalid or expired")]
+    LeaseInvalid,
+    #[error("invalid input: {0}")]
+    Invalid(String),
+}
+
+pub fn hash_token(t: &str) -> String {
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(t.as_bytes()))
+}
+
+fn new_id() -> String {
+    reborn_core::ids::random_name_id()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QueueSettings {
+    pub lease_secs: i64,
+    pub heartbeat_secs: u64,
+    pub max_attempts: i64,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            lease_secs: 300,
+            heartbeat_secs: 60,
+            max_attempts: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ImportReport {
+    pub added: usize,
+    pub duplicates: usize,
+    pub invalid: usize,
+    /// Added lines whose content was already uploaded or being uploaded
+    /// (they go after the new content).
+    pub existing: usize,
+    /// Why lines were rejected (first 100), by line number (1-based).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<Rejected>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Rejected {
+    pub line: usize,
+    pub problem: Problem,
+}
+
+const MAX_REJECTED: usize = 100;
+const MAX_BULK: usize = 10_000;
+
+/// Filter of the jobs list (also "every job matching" for bulk actions).
+#[derive(Debug, Clone, Default)]
+pub struct JobFilter {
+    pub state: Option<String>,
+    pub search: Option<String>,
+    pub kind: Option<Kind>,
+}
+
+/// `?1` state, `?2` search, `?3` kind.
+const JOB_FILTER: &str = "(?1 IS NULL OR state = ?1) AND (?2 IS NULL OR link LIKE '%' || ?2 || '%')
+    AND (?3 IS NULL OR kind = ?3)";
+
+impl JobFilter {
+    fn params(&self) -> (Option<&str>, Option<&str>, Option<&'static str>) {
+        (
+            self.state.as_deref(),
+            self.search.as_deref(),
+            self.kind.map(Kind::as_str),
+        )
+    }
+}
+
+pub enum JobSelection {
+    Ids(Vec<String>),
+    Filter(JobFilter),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BulkAction {
+    Delete,
+    Cancel,
+    Retry,
+    Priority(i64),
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct BulkReport {
+    pub done: usize,
+    pub skipped: usize,
+}
+
+/// Whether a job's content is repeated: already in the catalog (from another
+/// job or an import) or being/already uploaded by another job. Same content =
+/// same kind and TMDB id, and for series the same season and episode (quality
+/// and audio do not matter). Repeated jobs are uploaded too, after the new ones.
+const REPEATED: &str = "(jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobRow {
+    pub id: String,
+    pub link: String,
+    pub normalized_link: String,
+    pub source_id: Option<String>,
+    pub priority: i64,
+    pub state: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub last_error: Option<String>,
+    pub worker_id: Option<String>,
+    pub nzb_id: Option<String>,
+    pub bytes_total: i64,
+    pub bytes_confirmed: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+    pub kind: Option<Kind>,
+    pub tmdb_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub quality: Option<String>,
+    pub audio: Option<String>,
+    /// Content already uploaded or being uploaded by another job: this job
+    /// waits until the new content is done.
+    pub repeated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerRow {
+    pub id: String,
+    pub name: String,
+    /// Nick shown to other collaborators (chosen by the worker).
+    pub nick: Option<String>,
+    pub platform: String,
+    pub app_version: String,
+    pub status: String,
+    pub status_detail: Option<String>,
+    pub revoked: bool,
+    pub last_seen: i64,
+    pub created_at: i64,
+    pub bytes_downloaded: i64,
+    pub bytes_uploaded: i64,
+    pub jobs_completed: i64,
+    pub jobs_failed: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogRow {
+    pub id: i64,
+    pub job_id: Option<String>,
+    pub nzb_id: String,
+    pub original_name: String,
+    pub publish_name: String,
+    pub size: i64,
+    pub sha256: Option<String>,
+    pub provenance: String,
+    pub confidence: String,
+    pub worker_id: Option<String>,
+    pub published_at: i64,
+    pub kind: Option<Kind>,
+    pub tmdb_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub quality: Option<String>,
+    pub audio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_info: Option<reborn_protocol::FileMediaInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_source: Option<String>,
+    pub match_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Persistent audit event for a catalog entry (linked to `catalog_files.id` and `nzb_id`).
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogEventRow {
+    pub id: i64,
+    pub catalog_file_id: Option<i64>,
+    pub nzb_id: Option<String>,
+    pub event_type: String,
+    pub original_name: Option<String>,
+    pub normalized_name: Option<String>,
+    pub match_source: Option<String>,
+    pub detail: Option<String>,
+    pub created_at: i64,
+}
+
+/// Internal row loaded for automatic identification and Palantir normalization.
+#[derive(Debug, Clone)]
+pub struct CatalogPendingItem {
+    pub id: i64,
+    pub nzb_id: String,
+    pub original_name: String,
+    pub original_path: Vec<String>,
+    pub size: u64,
+    pub kind: Option<Kind>,
+    pub tmdb_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub quality: Option<String>,
+    pub audio: Option<String>,
+    pub media_info: Option<reborn_protocol::FileMediaInfo>,
+    pub match_source: Option<String>,
+    pub normalized_name: Option<String>,
+}
+
+/// Cached TMDB metadata used to compute Palantir `normalized_name` and check duration.
+#[derive(Debug, Clone)]
+pub struct CachedTmdbMeta {
+    pub title: String,
+    pub year: Option<i32>,
+    pub runtime_mins: Option<i64>,
+    pub episode_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Stats {
+    pub workers_registered: i64,
+    pub workers_connected: i64,
+    pub workers_available: i64,
+    pub workers_resting: i64,
+    pub jobs_pending: i64,
+    pub jobs_active: i64,
+    pub jobs_completed: i64,
+    pub jobs_failed: i64,
+    pub jobs_reused: i64,
+    pub files_processed: i64,
+    pub bytes_downloaded: i64,
+    pub bytes_uploaded: i64,
+    pub nzbs_generated: i64,
+    pub nzbs_imported: i64,
+    pub matches_pending_verification: i64,
+    /// Estimate: size of content found already published (not measured traffic).
+    pub estimated_bytes_saved: i64,
+    /// No new jobs are handed out while set; running ones may finish.
+    pub queue_paused: bool,
+}
+
+/// Community figures (see [`reborn_protocol::CommunityOverview`]) with each
+/// collaborator's grouping key, so one computation can be cached and then
+/// shown to every requester with its own entries marked as "you".
+#[derive(Debug, Clone, Default)]
+pub struct CommunitySnapshot {
+    pub enabled: bool,
+    pub generated_at: i64,
+    pub upload_bytes_per_sec: u64,
+    pub total_bytes_uploaded: u64,
+    pub total_jobs_completed: u64,
+    pub catalog: reborn_protocol::CatalogProgress,
+    /// (key, collaborator), already sorted.
+    online: Vec<(String, reborn_protocol::OnlineCollaborator)>,
+    /// (key, entry) for every collaborator with uploads, already sorted.
+    ranking: Vec<(String, reborn_protocol::RankingEntry)>,
+    recent: Vec<reborn_protocol::RecentUpload>,
+    /// worker id → (online key, ranking key).
+    keys: std::collections::HashMap<String, (String, String)>,
+}
+
+/// Ranking key of every worker without a nick (grouped in one entry).
+const ANONYMOUS: &str = "anon";
+
+/// Order of availability states, most available first.
+fn availability_rank(status: &str) -> u8 {
+    match status {
+        "transferring" => 0,
+        "available" => 1,
+        "resting" => 2,
+        "outside_schedule" => 3,
+        "quota_reached" => 4,
+        "paused" => 5,
+        _ => 6,
+    }
+}
+
+impl CommunitySnapshot {
+    /// Every collaborator with uploads, best first, with its grouping key
+    /// (`n:<nick>` or the shared anonymous key).
+    pub fn ranking_with_keys(&self) -> &[(String, reborn_protocol::RankingEntry)] {
+        &self.ranking
+    }
+
+    /// What `worker_id` sees: the first entries of each list, its own
+    /// entries marked, and its own ranking/online entry appended when it
+    /// is not among the first ones.
+    pub fn view(&self, worker_id: &str) -> reborn_protocol::CommunityOverview {
+        let (online_key, rank_key) = self
+            .keys
+            .get(worker_id)
+            .cloned()
+            .unwrap_or_else(|| (format!("w:{worker_id}"), ANONYMOUS.to_string()));
+        fn pick<T: Clone>(
+            all: &[(String, T)],
+            limit: usize,
+            me: &str,
+            mark: impl Fn(&mut T),
+        ) -> Vec<T> {
+            let mut out: Vec<T> = Vec::with_capacity(limit.min(all.len()) + 1);
+            for (i, (k, v)) in all.iter().enumerate() {
+                if i < limit || k == me {
+                    let mut v = v.clone();
+                    if k == me {
+                        mark(&mut v);
+                    }
+                    out.push(v);
+                    if i >= limit {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        reborn_protocol::CommunityOverview {
+            enabled: self.enabled,
+            generated_at: self.generated_at,
+            upload_bytes_per_sec: self.upload_bytes_per_sec,
+            total_bytes_uploaded: self.total_bytes_uploaded,
+            total_jobs_completed: self.total_jobs_completed,
+            catalog: self.catalog.clone(),
+            online_count: self.online.len() as u64,
+            online: pick(&self.online, ONLINE_LIMIT, &online_key, |c| c.you = true),
+            ranking: pick(&self.ranking, RANKING_LIMIT, &rank_key, |r| r.you = true),
+            recent: self.recent.clone(),
+        }
+    }
+}
+
+pub struct ClaimedAssignment {
+    pub assignment: reborn_protocol::Assignment,
+}
+
+/// Outcome of a worker attempting to claim a job.
+pub enum ClaimOutcome {
+    Assigned(ClaimedAssignment),
+    Empty,
+    /// Worker is below the coordinator's configured `min_worker_version`.
+    Outdated {
+        min_version: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+    pub settings: QueueSettings,
+}
+
+fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    Ok(JobRow {
+        id: r.get(0)?,
+        link: r.get(1)?,
+        normalized_link: r.get(2)?,
+        source_id: r.get(3)?,
+        priority: r.get(4)?,
+        state: r.get(5)?,
+        attempts: r.get(6)?,
+        max_attempts: r.get(7)?,
+        last_error: r.get(8)?,
+        worker_id: r.get(9)?,
+        nzb_id: r.get(10)?,
+        bytes_total: r.get(11)?,
+        bytes_confirmed: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+        completed_at: r.get(15)?,
+        kind: kind_at(r, 16)?,
+        tmdb_id: r.get(17)?,
+        season: r.get(18)?,
+        episode: r.get(19)?,
+        quality: r.get(20)?,
+        audio: r.get(21)?,
+        repeated: r.get(22)?,
+    })
+}
+
+/// Columns of [`JobRow`], read `FROM jobs` (the table must not be aliased).
+static JOB_COLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
+        worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at,
+        kind, tmdb_id, season, episode, quality, audio, {REPEATED}"
+    )
+});
+
+fn invalid_meta(p: Problem) -> StoreError {
+    StoreError::Invalid(format!("invalid {}", p.as_str()))
+}
+
+/// A title fit to show to other collaborators: no control or bidirectional
+/// override characters, trimmed, bounded. `None` if nothing is left.
+fn clean_title(s: &str) -> Option<String> {
+    let t: String = s
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(MAX_TITLE_CHARS)
+        .collect();
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn saturating_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// Columns read by [`catalog_row`], in order.
+pub(crate) const CATALOG_COLUMNS: &str = "id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
+                kind, tmdb_id, season, episode, quality, audio,
+                normalized_name, media_info_json, duration_secs, match_source, match_status, warnings_json";
+
+/// One `catalog_files` row selected with [`CATALOG_COLUMNS`].
+pub(crate) fn catalog_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogRow> {
+    let media_info_json: Option<String> = r.get(18)?;
+    let warnings_json: Option<String> = r.get(22)?;
+    Ok(CatalogRow {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        nzb_id: r.get(2)?,
+        original_name: r.get(3)?,
+        publish_name: r.get(4)?,
+        size: r.get(5)?,
+        sha256: r.get(6)?,
+        provenance: r.get(7)?,
+        confidence: r.get(8)?,
+        worker_id: r.get(9)?,
+        published_at: r.get(10)?,
+        kind: kind_at(r, 11)?,
+        tmdb_id: r.get(12)?,
+        season: r.get(13)?,
+        episode: r.get(14)?,
+        quality: r.get(15)?,
+        audio: r.get(16)?,
+        normalized_name: r.get(17)?,
+        media_info: media_info_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok()),
+        duration_secs: r.get(19)?,
+        match_source: r.get(20)?,
+        match_status: r
+            .get::<_, Option<String>>(21)?
+            .unwrap_or_else(|| "confirmed".into()),
+        warnings: warnings_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default(),
+    })
+}
+
+fn kind_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Kind>> {
+    Ok(r.get::<_, Option<String>>(i)?
+        .as_deref()
+        .and_then(Kind::parse))
+}
+
+impl Store {
+    pub fn open(path: &Path, settings: QueueSettings) -> Result<Self, StoreError> {
+        Self::init(Connection::open(path)?, settings)
+    }
+
+    pub fn open_in_memory(settings: QueueSettings) -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?, settings)
+    }
+
+    fn init(mut conn: Connection, settings: QueueSettings) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect()).to_latest(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            settings,
+        })
+    }
+
+    /// Runs `f` on the blocking pool (rusqlite is synchronous).
+    pub async fn run<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<R, StoreError> + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let s = self.clone();
+        tokio::task::spawn_blocking(move || f(&s))
+            .await
+            .expect("store task panicked")
+    }
+
+    /// Records an event not tied to a transaction.
+    pub fn log_event(&self, job: Option<&str>, kind: &str, detail: Option<&str>, now: i64) {
+        let c = self.conn.lock().unwrap();
+        Self::event(&c, now, job, None, kind, detail);
+    }
+
+    fn event(
+        conn: &Connection,
+        now: i64,
+        job: Option<&str>,
+        worker: Option<&str>,
+        kind: &str,
+        detail: Option<&str>,
+    ) {
+        let _ = conn.execute(
+            "INSERT INTO events (at, job_id, worker_id, kind, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now, job, worker, kind, detail],
+        );
+    }
+
+    // ───────────── settings ─────────────
+
+    pub fn queue_paused(&self) -> Result<bool, StoreError> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT value FROM settings WHERE key = 'queue_paused'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|v| v == "1"))
+    }
+
+    pub fn set_queue_paused(&self, paused: bool) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO settings (key, value) VALUES ('queue_paused', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [if paused { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    /// Free-form setting (`None` if unset).
+    pub fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        Ok(
+            c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        )
+    }
+
+    /// Sets (`Some`) or removes (`None`) a setting.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<(), StoreError> {
+        let c = self.conn.lock().unwrap();
+        match value {
+            Some(v) => c.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => c.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
+    /// Aggregate figures for workers (no identities). `day_start` is the
+    /// unix time of the current day's 00:00 UTC.
+    pub fn network_overview(
+        &self,
+        now: i64,
+        offline_after: i64,
+        day_start: i64,
+    ) -> Result<reborn_protocol::NetworkOverview, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let q = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
+            Ok(c.query_row(sql, p, |r| r.get::<_, Option<i64>>(0))?
+                .unwrap_or(0)
+                .max(0) as u64)
+        };
+        let latest = match c
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'latest_worker_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(v) => Some(v),
+            None => {
+                let mut st = c.prepare("SELECT app_version FROM workers WHERE revoked = 0")?;
+                let versions = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                versions
+                    .into_iter()
+                    .filter_map(|v| reborn_protocol::parse_version(&v).map(|p| (p, v)))
+                    .max_by_key(|(p, _)| *p)
+                    .map(|(_, v)| v)
+            }
+        };
+        let min_worker_version = c
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_MIN_WORKER_VERSION],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(reborn_protocol::NetworkOverview {
+            jobs_pending: q(
+                "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')",
+                &[],
+            )?,
+            jobs_active: q(
+                "SELECT COUNT(*) FROM jobs WHERE state IN ('assigned','running')",
+                &[],
+            )?,
+            workers_active: q(
+                "SELECT COUNT(*) FROM workers WHERE revoked = 0 AND last_seen > ?1",
+                &[&(now - offline_after)],
+            )?,
+            files_published_today: q(
+                "SELECT COUNT(*) FROM catalog_files WHERE provenance = 'local_generated' AND published_at >= ?1",
+                &[&day_start],
+            )?,
+            bytes_published_today: q(
+                "SELECT SUM(size) FROM catalog_files WHERE provenance = 'local_generated' AND published_at >= ?1",
+                &[&day_start],
+            )?,
+            latest_worker_version: latest,
+            min_worker_version,
+        })
+    }
+
+    /// Everything the community view shows (see [`CommunitySnapshot`]).
+    /// A handful of indexed queries; the API caches the result for a few
+    /// seconds, so its cost does not grow with the number of viewers.
+    pub fn community(&self, now: i64, offline_after: i64) -> Result<CommunitySnapshot, StoreError> {
+        self.community_snapshot(now, offline_after, true)
+    }
+
+    /// Like [`Store::community`], but computed even when the community view
+    /// is hidden from workers (for the admin's own Telegram summary).
+    pub fn community_report(
+        &self,
+        now: i64,
+        offline_after: i64,
+    ) -> Result<CommunitySnapshot, StoreError> {
+        self.community_snapshot(now, offline_after, false)
+    }
+
+    fn community_snapshot(
+        &self,
+        now: i64,
+        offline_after: i64,
+        respect_hidden: bool,
+    ) -> Result<CommunitySnapshot, StoreError> {
+        use reborn_protocol::{ActiveUpload, OnlineCollaborator, RankingEntry, RecentUpload};
+        use std::collections::HashMap;
+        let c = self.conn.lock().unwrap();
+        let hidden = respect_hidden
+            && c.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_COMMUNITY_HIDDEN],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1");
+        if hidden {
+            return Ok(CommunitySnapshot {
+                generated_at: now,
+                ..Default::default()
+            });
+        }
+        let to_u64 = |v: i64| v.max(0) as u64;
+
+        // Workers: grouping keys, totals, ranking and who is online.
+        struct W {
+            id: String,
+            nick: Option<String>,
+            nick_key: Option<String>,
+            status: String,
+            online: bool,
+            last_upload_bps: u64,
+            last_upload_bps_at: Option<i64>,
+        }
+        let mut workers = vec![];
+        let mut ranking: HashMap<String, (Option<String>, i64, u64, u64)> = HashMap::new();
+        let (mut total_bytes, mut total_jobs) = (0u64, 0u64);
+        {
+            let mut st = c.prepare(
+                "SELECT id, nick, nick_key, status, last_seen, revoked, bytes_uploaded, jobs_completed,
+                        last_upload_bps, last_upload_bps_at
+                 FROM workers",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let w = W {
+                    id: r.get(0)?,
+                    nick: r.get(1)?,
+                    nick_key: r.get(2)?,
+                    status: r.get(3)?,
+                    online: r.get::<_, i64>(5)? == 0 && r.get::<_, i64>(4)? > now - offline_after,
+                    last_upload_bps: to_u64(r.get(8)?),
+                    last_upload_bps_at: r.get(9)?,
+                };
+                let last_seen: i64 = r.get(4)?;
+                let (bytes, jobs) = (to_u64(r.get(6)?), to_u64(r.get(7)?));
+                total_bytes = total_bytes.saturating_add(bytes);
+                total_jobs = total_jobs.saturating_add(jobs);
+                let key = w
+                    .nick_key
+                    .as_ref()
+                    .map_or_else(|| ANONYMOUS.to_string(), |k| format!("n:{k}"));
+                let e = ranking.entry(key).or_insert((None, i64::MIN, 0, 0));
+                // shown as the nick of the group's most recently seen computer
+                if w.nick.is_some() && last_seen > e.1 {
+                    e.0 = w.nick.clone();
+                    e.1 = last_seen;
+                }
+                e.2 = e.2.saturating_add(bytes);
+                e.3 = e.3.saturating_add(jobs);
+                workers.push(w);
+            }
+        }
+        let mut ranking: Vec<(String, RankingEntry)> = ranking
+            .into_iter()
+            .filter(|(_, (_, _, bytes, jobs))| *bytes > 0 || *jobs > 0)
+            .map(|(k, (nick, _, bytes, jobs))| {
+                let nick = if k == ANONYMOUS { None } else { nick };
+                (
+                    k,
+                    RankingEntry {
+                        position: 0,
+                        nick,
+                        you: false,
+                        bytes_uploaded: bytes,
+                        jobs_completed: jobs,
+                    },
+                )
+            })
+            .collect();
+        ranking.sort_by(|(ka, a), (kb, b)| {
+            b.bytes_uploaded
+                .cmp(&a.bytes_uploaded)
+                .then(b.jobs_completed.cmp(&a.jobs_completed))
+                .then(ka.cmp(kb))
+        });
+        for (i, (_, e)) in ranking.iter_mut().enumerate() {
+            e.position = i as u64 + 1;
+        }
+
+        // Uploads in progress, with the speed measured between heartbeats
+        // (a figure older than three heartbeats no longer counts).
+        let fresh_after = now - 3 * self.settings.heartbeat_secs as i64;
+        #[derive(Default)]
+        struct WorkerUploads {
+            bps: u64,
+            fresh_claim: bool,
+            active: Vec<(i64, ActiveUpload)>,
+        }
+        let mut uploads: HashMap<String, WorkerUploads> = HashMap::new();
+        let mut network_bps = 0u64;
+        {
+            let mut st = c.prepare(
+                "SELECT a.worker_id, a.upload_bps, a.last_heartbeat, j.title, j.bytes_total, j.bytes_confirmed,
+                    a.assigned_at
+                 FROM assignments a JOIN jobs j ON j.id = a.job_id
+                 WHERE a.state = 'active' AND a.expires_at > ?1",
+            )?;
+            let mut rows = st.query([now])?;
+            while let Some(r) = rows.next()? {
+                let worker: String = r.get(0)?;
+                let last_hb: Option<i64> = r.get(2)?;
+                let assigned_at: i64 = r.get(6)?;
+                let fresh = last_hb.is_some_and(|t| t >= fresh_after);
+                let bps = if fresh { to_u64(r.get(1)?) } else { 0 };
+                network_bps = network_bps.saturating_add(bps);
+                let e = uploads.entry(worker).or_default();
+                e.bps = e.bps.saturating_add(bps);
+                if last_hb.is_none() && assigned_at >= fresh_after {
+                    e.fresh_claim = true;
+                }
+                e.active.push((
+                    assigned_at,
+                    ActiveUpload {
+                        title: r.get(3)?,
+                        bytes_total: to_u64(r.get(4)?),
+                        bytes_confirmed: to_u64(r.get(5)?),
+                    },
+                ));
+            }
+        }
+
+        // Online collaborators, grouped by nick (anonymous computers apart).
+        let mut keys = HashMap::with_capacity(workers.len());
+        let mut online: HashMap<String, (OnlineCollaborator, Vec<(i64, ActiveUpload)>)> =
+            HashMap::new();
+        for w in workers {
+            let (online_key, rank_key) = match &w.nick_key {
+                Some(k) => (format!("n:{k}"), format!("n:{k}")),
+                None => (format!("w:{}", w.id), ANONYMOUS.to_string()),
+            };
+            keys.insert(w.id.clone(), (online_key.clone(), rank_key));
+            if !w.online {
+                continue;
+            }
+            let WorkerUploads {
+                mut bps,
+                fresh_claim,
+                active: ups,
+            } = uploads.remove(&w.id).unwrap_or_default();
+            // Carry over speed from a recently completed upload while a freshly
+            // claimed job is waiting for its first heartbeat (small files often
+            // finish before the first heartbeat fires).
+            if bps == 0
+                && fresh_claim
+                && w.last_upload_bps > 0
+                && w.last_upload_bps_at.is_some_and(|t| t >= fresh_after)
+            {
+                bps = w.last_upload_bps;
+                network_bps = network_bps.saturating_add(bps);
+            }
+            let (e, all_ups) = online.entry(online_key).or_insert_with(|| {
+                (
+                    OnlineCollaborator {
+                        nick: w.nick.clone(),
+                        you: false,
+                        status: String::new(),
+                        upload_bytes_per_sec: 0,
+                        uploads: vec![],
+                    },
+                    vec![],
+                )
+            });
+            e.upload_bytes_per_sec = e.upload_bytes_per_sec.saturating_add(bps);
+            all_ups.extend(ups);
+            // the most available state among the collaborator's computers
+            // ("transferring" without an upload in progress = available)
+            let status = if w.status == "transferring" {
+                "available".to_string()
+            } else {
+                w.status
+            };
+            if e.status.is_empty() || availability_rank(&status) < availability_rank(&e.status) {
+                e.status = status;
+            }
+        }
+        let mut online: Vec<(String, OnlineCollaborator)> = online
+            .into_iter()
+            .map(|(k, (mut v, mut ups))| {
+                ups.sort_by_key(|(at, _)| *at);
+                v.uploads = ups.into_iter().map(|(_, u)| u).collect();
+                if !v.uploads.is_empty() {
+                    v.status = "transferring".into();
+                }
+                (k, v)
+            })
+            .collect();
+        // uploading first (fastest first), then the most available, then by
+        // nick, ignoring case (the key is "n:" + lowercase nick; anonymous
+        // computers last)
+        online.sort_by(|(ka, a), (kb, b)| {
+            availability_rank(&a.status)
+                .cmp(&availability_rank(&b.status))
+                .then(b.upload_bytes_per_sec.cmp(&a.upload_bytes_per_sec))
+                .then(a.nick.is_none().cmp(&b.nick.is_none()))
+                .then(ka.cmp(kb))
+        });
+
+        // One indexed count per state: ~10× faster than one pass over every
+        // job evaluating the state of each (35 ms vs 360 ms, 300 000 jobs).
+        let mut catalog = reborn_protocol::CatalogProgress::default();
+        {
+            let mut st = c.prepare_cached("SELECT COUNT(*) FROM jobs WHERE state = ?1")?;
+            for (state, done, active) in [
+                ("completed", true, false),
+                ("reused", true, false),
+                ("assigned", false, true),
+                ("running", false, true),
+                ("pending", false, false),
+                ("retrying", false, false),
+                ("resolving", false, false),
+                ("searching", false, false),
+                ("awaiting_verification", false, false),
+                ("paused", false, false),
+            ] {
+                let n = to_u64(st.query_row([state], |r| r.get(0))?);
+                let slot = if done {
+                    &mut catalog.done
+                } else if active {
+                    &mut catalog.active
+                } else {
+                    &mut catalog.pending
+                };
+                *slot += n;
+            }
+        }
+        let recent = {
+            let mut st = c.prepare(
+                // jobs completed before titles existed (D31): their largest file
+                "SELECT COALESCE(j.title, (SELECT c.original_name FROM catalog_files c
+                        WHERE c.job_id = j.id ORDER BY c.size DESC LIMIT 1)),
+                    w.nick, j.completed_at
+                 FROM jobs j LEFT JOIN workers w ON w.id = j.worker_id
+                 WHERE j.state = 'completed' AND j.completed_at IS NOT NULL
+                 ORDER BY j.completed_at DESC LIMIT ?1",
+            )?;
+            st.query_map([RECENT_LIMIT as i64], |r| {
+                Ok(RecentUpload {
+                    title: r
+                        .get::<_, Option<String>>(0)?
+                        .as_deref()
+                        .and_then(clean_title),
+                    nick: r.get(1)?,
+                    completed_at: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(CommunitySnapshot {
+            enabled: true,
+            generated_at: now,
+            upload_bytes_per_sec: network_bps,
+            total_bytes_uploaded: total_bytes,
+            total_jobs_completed: total_jobs,
+            catalog,
+            online,
+            ranking,
+            recent,
+            keys,
+        })
+    }
+
+    // ───────────── links / jobs ─────────────
+
+    /// Adds bare links without metadata (CSV `link,priority` accepted). Only for
+    /// tests and tooling: the admin API requires [`Store::import_typed`].
+    /// Lines starting with `#` and blank lines are ignored. Duplicates are
+    /// detected by the normalized form.
+    pub fn import_links(
+        &self,
+        text: &str,
+        default_priority: i64,
+        now: i64,
+    ) -> Result<ImportReport, StoreError> {
+        self.import_lines(text, now, |line| {
+            if line.eq_ignore_ascii_case("link,priority") {
+                return Err(None);
+            }
+            let (link, prio) = match line.rsplit_once(',') {
+                Some((l, p)) if p.trim().parse::<i64>().is_ok() => {
+                    (l.trim().trim_matches('"'), p.trim().parse().unwrap())
+                }
+                _ => (line.trim_matches('"'), default_priority),
+            };
+            Ok((link.to_string(), prio.clamp(-1000, 1000), None))
+        })
+    }
+
+    /// Adds films or series episodes, every line complete (see
+    /// [`crate::media`] for the formats). Incomplete lines are rejected and
+    /// reported with the reason.
+    pub fn import_typed(
+        &self,
+        text: &str,
+        kind: Kind,
+        now: i64,
+    ) -> Result<ImportReport, StoreError> {
+        self.import_lines(text, now, |line| {
+            if media::is_header(line) {
+                return Err(None);
+            }
+            let (link, prio, meta) = media::parse_line(line, kind).map_err(Some)?;
+            Ok((link, prio, Some(meta)))
+        })
+    }
+
+    /// `parse` returns `Err(None)` to skip a line, `Err(Some(p))` to reject it.
+    fn import_lines(
+        &self,
+        text: &str,
+        now: i64,
+        parse: impl Fn(&str) -> Result<(String, i64, Option<MediaMeta>), Option<Problem>>,
+    ) -> Result<ImportReport, StoreError> {
+        if text.len() > 16 * 1024 * 1024 {
+            return Err(StoreError::Invalid("import too large".into()));
+        }
+        let mut rep = ImportReport::default();
+        let reject = |rep: &mut ImportReport, line: usize, problem: Problem| {
+            rep.invalid += 1;
+            if rep.rejected.len() < MAX_REJECTED {
+                rep.rejected.push(Rejected { line, problem });
+            }
+        };
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (link, prio, meta) = match parse(line) {
+                Ok(v) => v,
+                Err(None) => continue,
+                Err(Some(p)) => {
+                    reject(&mut rep, n + 1, p);
+                    continue;
+                }
+            };
+            let Some(norm) = reborn_provider_alldebrid::normalize_link(&link) else {
+                reject(&mut rep, n + 1, Problem::Link);
+                continue;
+            };
+            let m = meta.as_ref();
+            // Repeated content is added too (it goes after the new content);
+            // the report only says how many.
+            if let Some(m) = m {
+                let uploaded: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM catalog_files
+                        WHERE kind = ?1 AND tmdb_id = ?2 AND season IS ?3 AND episode IS ?4)
+                     OR EXISTS (SELECT 1 FROM jobs WHERE state IN ('assigned','running','completed','reused')
+                        AND kind = ?1 AND tmdb_id = ?2 AND season IS ?3 AND episode IS ?4)",
+                    params![m.kind.as_str(), m.tmdb_id, m.season, m.episode],
+                    |r| r.get(0),
+                )?;
+                if uploaded {
+                    rep.existing += 1;
+                }
+            }
+            let inserted = tx.execute(
+                "INSERT INTO jobs (id, link, normalized_link, priority, state, max_attempts, created_at, updated_at,
+                    kind, tmdb_id, season, episode, quality, audio)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(normalized_link) DO NOTHING",
+                params![
+                    new_id(),
+                    link,
+                    norm,
+                    prio,
+                    self.settings.max_attempts,
+                    now,
+                    m.map(|m| m.kind.as_str()),
+                    m.map(|m| m.tmdb_id),
+                    m.and_then(|m| m.season),
+                    m.and_then(|m| m.episode),
+                    m.map(|m| m.quality.as_str()),
+                    m.map(|m| m.audio.as_str())
+                ],
+            )?;
+            if inserted == 1 {
+                rep.added += 1
+            } else {
+                rep.duplicates += 1
+            }
+        }
+        tx.commit()?;
+        Ok(rep)
+    }
+
+    pub fn job(&self, id: &str) -> Result<JobRow, StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            &format!("SELECT {} FROM jobs WHERE id = ?1", *JOB_COLS),
+            [id],
+            job_from_row,
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub fn list_jobs(
+        &self,
+        state: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<JobRow>, StoreError> {
+        self.list_jobs_in(state, search, None, limit, offset)
+    }
+
+    /// Like [`Store::list_jobs`], optionally only films or only series.
+    pub fn list_jobs_in(
+        &self,
+        state: Option<&str>,
+        search: Option<&str>,
+        kind: Option<Kind>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<JobRow>, StoreError> {
+        let f = JobFilter {
+            state: state.map(Into::into),
+            search: search.map(Into::into),
+            kind,
+        };
+        Ok(self.jobs_page(&f, limit, offset)?.0)
+    }
+
+    /// One page of the jobs matching `f` (newest first) and how many match.
+    pub fn jobs_page(
+        &self,
+        f: &JobFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<JobRow>, i64), StoreError> {
+        let c = self.conn.lock().unwrap();
+        let total: i64 = c.query_row(
+            &format!("SELECT COUNT(*) FROM jobs WHERE {JOB_FILTER}"),
+            f.params(),
+            |r| r.get(0),
+        )?;
+        let mut st = c.prepare(&format!(
+            "SELECT {} FROM jobs WHERE {JOB_FILTER}
+             ORDER BY created_at DESC, rowid DESC LIMIT ?4 OFFSET ?5",
+            *JOB_COLS
+        ))?;
+        let rows = st
+            .query_map(
+                params![
+                    f.state.as_deref(),
+                    f.search.as_deref(),
+                    f.kind.map(Kind::as_str),
+                    limit.clamp(1, 1000),
+                    offset.max(0)
+                ],
+                job_from_row,
+            )?
+            .collect::<Result<_, _>>()?;
+        Ok((rows, total))
+    }
+
+    /// Sets what a job is (validated) and copies it to its catalog entries.
+    pub fn set_job_meta(&self, id: &str, meta: MediaMeta, now: i64) -> Result<(), StoreError> {
+        let m = meta.validate().map_err(invalid_meta)?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE jobs SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7,
+                updated_at = ?8 WHERE id = ?1",
+            params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio, now],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7,
+                normalized_name = NULL, match_source = 'manual', match_status = 'confirmed'
+             WHERE job_id = ?1",
+            params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio],
+        )?;
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+             SELECT id, nzb_id, 'manual_override', original_name, 'manual', ?2, ?3
+             FROM catalog_files WHERE job_id = ?1",
+            params![
+                id,
+                format!("job_meta kind={} tmdb={}", m.kind.as_str(), m.tmdb_id),
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets what one catalog entry is (validated), marks it as manual, clears
+    /// its `normalized_name` so it is recomputed with the new TMDB entry, and
+    /// records a `manual_override` audit event.
+    pub fn set_catalog_meta(&self, id: i64, meta: MediaMeta) -> Result<(), StoreError> {
+        let m = meta.validate().map_err(invalid_meta)?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nzb_id, original_name)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        tx.execute(
+            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5,
+                quality = ?6, audio = ?7, normalized_name = NULL, match_source = 'manual',
+                match_status = 'confirmed'
+             WHERE id = ?1",
+            params![
+                id,
+                m.kind.as_str(),
+                m.tmdb_id,
+                m.season,
+                m.episode,
+                m.quality,
+                m.audio
+            ],
+        )?;
+        let detail = format!(
+            "kind={} tmdb_id={} season={:?} episode={:?}",
+            m.kind.as_str(),
+            m.tmdb_id,
+            m.season,
+            m.episode
+        );
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+             VALUES (?1, ?2, 'manual_override', ?3, 'manual', ?4, ?5)",
+            params![id, nzb_id, original_name, detail, crate::api::now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_priority(&self, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
+        Self::priority_tx(&self.conn.lock().unwrap(), id, priority, now)
+    }
+
+    fn priority_tx(c: &Connection, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
+        let n = c.execute(
+            "UPDATE jobs SET priority = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, priority.clamp(-1000, 1000), now],
+        )?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Cancels a job. An active assignment is ended: the worker learns it at
+    /// its next heartbeat and its lease token stops being accepted.
+    pub fn cancel_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        Self::cancel_tx(&tx, id, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn cancel_tx(tx: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
+        let n = tx.execute(
+            "UPDATE jobs SET state = 'cancelled', updated_at = ?2 WHERE id = ?1
+                AND state NOT IN ('completed','reused','cancelled')",
+            params![id, now],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "UPDATE assignments SET state = 'cancelled', ended_at = ?2 WHERE job_id = ?1 AND state = 'active'",
+            params![id, now],
+        )?;
+        Self::event(tx, now, Some(id), None, "cancelled", None);
+        Ok(())
+    }
+
+    /// Removes a job that no worker is working on. Its published NZB and
+    /// catalog entries stay (they are removed from the catalog); the link can
+    /// be imported again afterwards.
+    pub fn delete_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        Self::delete_tx(&tx, id, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_tx(tx: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
+        let busy: bool = tx
+            .query_row(
+                "SELECT state IN ('assigned','running')
+                    OR EXISTS (SELECT 1 FROM assignments WHERE job_id = ?1 AND state = 'active')
+                 FROM jobs WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        if busy {
+            return Err(StoreError::Invalid(
+                "the job is in progress: cancel it first".into(),
+            ));
+        }
+        tx.execute("DELETE FROM assignments WHERE job_id = ?1", [id])?;
+        tx.execute(
+            "UPDATE catalog_files SET job_id = NULL WHERE job_id = ?1",
+            [id],
+        )?;
+        tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id = ?1", [id])?;
+        tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        Self::event(tx, now, Some(id), None, "deleted", None);
+        Ok(())
+    }
+
+    /// Puts a failed/cancelled job back in the queue with a fresh attempt budget.
+    pub fn retry_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        Self::retry_tx(&self.conn.lock().unwrap(), id, now)
+    }
+
+    fn retry_tx(c: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
+        let n = c.execute(
+            "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?2
+             WHERE id = ?1 AND state IN ('failed','cancelled')",
+            params![id, now],
+        )?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Applies one action to the selected jobs (explicit ids, or every job
+    /// matching a filter) in a single transaction, with set-based SQL so even
+    /// hundreds of thousands of jobs take little time. Jobs the action does
+    /// not apply to (e.g. deleting one in progress) are skipped and counted.
+    pub fn bulk_jobs(
+        &self,
+        selection: &JobSelection,
+        action: BulkAction,
+        now: i64,
+    ) -> Result<BulkReport, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS bulk_ids (id TEXT PRIMARY KEY); DELETE FROM bulk_ids;",
+        )?;
+        let selected = match selection {
+            JobSelection::Ids(ids) => {
+                let mut ins = tx.prepare("INSERT OR IGNORE INTO bulk_ids (id) VALUES (?1)")?;
+                for id in ids.iter().take(MAX_BULK) {
+                    ins.execute([id])?;
+                }
+                ids.len().min(MAX_BULK)
+            }
+            JobSelection::Filter(f) => tx.execute(
+                &format!("INSERT INTO bulk_ids (id) SELECT id FROM jobs WHERE {JOB_FILTER}"),
+                f.params(),
+            )?,
+        };
+        const IN_BULK: &str = "id IN (SELECT id FROM bulk_ids)";
+        let done = match action {
+            BulkAction::Delete => {
+                // never a job a worker holds
+                tx.execute(
+                    "DELETE FROM bulk_ids WHERE id IN (SELECT id FROM jobs WHERE state IN ('assigned','running'))
+                        OR id IN (SELECT job_id FROM assignments WHERE state = 'active')",
+                    [],
+                )?;
+                tx.execute("DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(
+                    "UPDATE catalog_files SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
+                tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(&format!("DELETE FROM jobs WHERE {IN_BULK}"), [])?
+            }
+            BulkAction::Cancel => {
+                let open = "state NOT IN ('completed','reused','cancelled')";
+                tx.execute(
+                    &format!(
+                        "UPDATE assignments SET state = 'cancelled', ended_at = ?1 WHERE state = 'active'
+                         AND job_id IN (SELECT id FROM jobs WHERE {IN_BULK} AND {open})"
+                    ),
+                    [now],
+                )?;
+                tx.execute(
+                    &format!("UPDATE jobs SET state = 'cancelled', updated_at = ?1 WHERE {IN_BULK} AND {open}"),
+                    [now],
+                )?
+            }
+            BulkAction::Retry => tx.execute(
+                &format!(
+                    "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?1
+                     WHERE {IN_BULK} AND state IN ('failed','cancelled')"
+                ),
+                [now],
+            )?,
+            BulkAction::Priority(p) => tx.execute(
+                &format!("UPDATE jobs SET priority = ?1, updated_at = ?2 WHERE {IN_BULK}"),
+                params![p.clamp(-1000, 1000), now],
+            )?,
+        };
+        tx.execute("DELETE FROM bulk_ids", [])?;
+        Self::event(
+            &tx,
+            now,
+            None,
+            None,
+            "bulk",
+            Some(&format!("{action:?}: {done} of {selected}")),
+        );
+        tx.commit()?;
+        Ok(BulkReport {
+            done,
+            skipped: selected.saturating_sub(done),
+        })
+    }
+
+    // ───────────── workers ─────────────
+
+    pub fn create_enrollment_token(
+        &self,
+        label: &str,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let token = format!("enr_{}", random_token());
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO enrollment_tokens (token_hash, label, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash_token(&token), label.chars().take(100).collect::<String>(), now, now + ttl_secs],
+        )?;
+        Ok(token)
+    }
+
+    /// One-time enrollment: consumes the enrollment token, returns (id, token).
+    pub fn register_worker(
+        &self,
+        enrollment_token: &str,
+        name: &str,
+        platform: &str,
+        app_version: &str,
+        now: i64,
+    ) -> Result<(String, String), StoreError> {
+        let clean = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        };
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE enrollment_tokens SET used_at = ?2 WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+            params![hash_token(enrollment_token), now],
+        )?;
+        if n != 1 {
+            return Err(StoreError::Unauthorized);
+        }
+        let id = new_id();
+        let token = format!("wkr_{}", random_token());
+        tx.execute(
+            "INSERT INTO workers (id, name, token_hash, platform, app_version, status, last_seen, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'available', ?6, ?6)",
+            params![id, clean(name), hash_token(&token), clean(platform), clean(app_version), now],
+        )?;
+        tx.execute(
+            "UPDATE enrollment_tokens SET worker_id = ?2 WHERE token_hash = ?1",
+            params![hash_token(enrollment_token), id],
+        )?;
+        Self::event(&tx, now, None, Some(&id), "worker_registered", None);
+        tx.commit()?;
+        Ok((id, token))
+    }
+
+    /// Resolves a worker token to a non-revoked worker id and records last_seen.
+    pub fn authenticate_worker(&self, token: &str, now: i64) -> Result<String, StoreError> {
+        self.authenticate_worker_touch(token, Some(now))
+    }
+
+    /// Like [`Store::authenticate_worker`], but `last_seen` is only recorded
+    /// with `Some(now)`: looking at the community view (the app's Home) is
+    /// not working, and must not make an idle computer appear online.
+    pub fn authenticate_worker_touch(
+        &self,
+        token: &str,
+        now: Option<i64>,
+    ) -> Result<String, StoreError> {
+        self.authenticate_worker_seen(token, now, None)
+    }
+
+    /// Like [`Store::authenticate_worker_touch`], and with `Some(now)` also
+    /// records the app version the worker reports on this request. The
+    /// version given at join time goes stale as soon as the worker updates,
+    /// so the panel would keep showing the old one.
+    pub fn authenticate_worker_seen(
+        &self,
+        token: &str,
+        now: Option<i64>,
+        app_version: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let id: Option<String> = c
+            .query_row(
+                "SELECT id FROM workers WHERE token_hash = ?1 AND revoked = 0",
+                [hash_token(token)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = id.ok_or(StoreError::Unauthorized)?;
+        if let Some(now) = now {
+            c.execute(
+                "UPDATE workers SET last_seen = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            if let Some(v) = app_version.filter(|v| reborn_protocol::parse_version(v).is_some()) {
+                c.execute(
+                    "UPDATE workers SET app_version = ?2 WHERE id = ?1 AND app_version <> ?2",
+                    params![id, v],
+                )?;
+            }
+        }
+        Ok(id)
+    }
+
+    pub fn set_worker_status(
+        &self,
+        id: &str,
+        status: &str,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let detail = detail.map(|d| reborn_core::redact(d).chars().take(300).collect::<String>());
+        self.conn.lock().unwrap().execute(
+            "UPDATE workers SET status = ?2, status_detail = ?3, last_seen = ?4 WHERE id = ?1",
+            params![id, status, detail, now],
+        )?;
+        Ok(())
+    }
+
+    /// Sets (`Some`) or clears (`None`) the nick a worker shows to other
+    /// collaborators. Validated with [`reborn_protocol::normalize_nick`].
+    pub fn set_worker_nick(&self, id: &str, nick: Option<&str>) -> Result<(), StoreError> {
+        let nick = reborn_protocol::normalize_nick(nick.unwrap_or(""))
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let key = nick.as_deref().map(str::to_lowercase);
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE workers SET nick = ?2, nick_key = ?3 WHERE id = ?1",
+            params![id, nick, key],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Revokes a worker; its active assignments are released immediately.
+    pub fn revoke_worker(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute("UPDATE workers SET revoked = 1 WHERE id = ?1", [id])?;
+        Self::remove_replica_peer(&tx, id, now)?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let jobs: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT job_id FROM assignments WHERE worker_id = ?1 AND state = 'active'",
+            )?;
+            st.query_map([id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE worker_id = ?1 AND state = 'active'",
+            params![id, now],
+        )?;
+        for j in jobs {
+            tx.execute(
+                "UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
+                    worker_id = NULL, updated_at = ?2 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![j, now],
+            )?;
+        }
+        Self::event(&tx, now, None, Some(id), "worker_revoked", None);
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_workers(&self, now: i64, offline_after: i64) -> Result<Vec<WorkerRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, name, platform, app_version, status, status_detail, revoked, last_seen, created_at,
+                    bytes_downloaded, bytes_uploaded, jobs_completed, jobs_failed, nick FROM workers ORDER BY created_at",
+        )?;
+        let rows = st.query_map([], |r| {
+            let last_seen: i64 = r.get(7)?;
+            let status: String = r.get(4)?;
+            Ok(WorkerRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                platform: r.get(2)?,
+                app_version: r.get(3)?,
+                status: if now - last_seen > offline_after {
+                    "disconnected".into()
+                } else {
+                    status
+                },
+                status_detail: r.get(5)?,
+                revoked: r.get::<_, i64>(6)? != 0,
+                last_seen,
+                created_at: r.get(8)?,
+                bytes_downloaded: r.get(9)?,
+                bytes_uploaded: r.get(10)?,
+                jobs_completed: r.get(11)?,
+                jobs_failed: r.get(12)?,
+                nick: r.get(13)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ───────────── assignments (pull + leases) ─────────────
+
+    /// Atomically assigns the highest-priority runnable job to `worker_id`.
+    /// Next job to hand out: new content first, repeated content only when no
+    /// new content is waiting; then priority and age. One query per state so
+    /// SQLite walks the `jobs_queue` index in order and stops at the first
+    /// match instead of sorting every pending job.
+    fn next_job(
+        tx: &Connection,
+        worker_id: &str,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+        fresh_checkpoint: bool,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        let compatible_source = match (supports_nzb_source, supports_hoster_source) {
+            (true, true) => "",
+            (false, true) => "AND normalized_link NOT LIKE 'https://nzbindex.com/download/%'",
+            (true, false) => "AND normalized_link LIKE 'https://nzbindex.com/download/%'",
+            (false, false) => return Ok(None),
+        };
+        for only_new in [true, false] {
+            let new_filter = if only_new {
+                format!("AND NOT {REPEATED}")
+            } else {
+                String::new()
+            };
+            let mut best: Option<(i64, i64, String, String, i64)> = None;
+            for state in ["pending", "retrying"] {
+                let sql = format!(
+                    "SELECT priority, created_at, id, link, attempts FROM jobs
+                     WHERE state = ?1 AND attempts < max_attempts
+                       AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
+                       AND (?2 OR replica_generation = 0 OR NOT EXISTS (
+                           SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
+                       ))
+                       {new_filter} {compatible_source}
+                     ORDER BY priority DESC, created_at ASC LIMIT 1"
+                );
+                let row: Option<(i64, i64, String, String, i64)> = tx
+                    .query_row(&sql, params![state, fresh_checkpoint, worker_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })
+                    .optional()?;
+                // A link that failed waits until every pending one was tried:
+                // pending first, then retrying (each by priority and age).
+                if let Some(r) = row
+                    && best.as_ref().is_none_or(|b| (-r.0, r.1) < (-b.0, b.1))
+                {
+                    best = Some(r);
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            if let Some((_, _, id, link, attempts)) = best {
+                return Ok(Some((id, link, attempts)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn claim(
+        &self,
+        worker_id: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        self.claim_with_nzb_source(worker_id, now, false)
+    }
+
+    /// Claims a job the worker can fetch: NZBs (needs a Usenet source
+    /// account) and/or hoster links (needs AllDebrid).
+    pub fn claim_with_nzb_source(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        self.claim_with_sources(worker_id, now, supports_nzb_source, true)
+    }
+
+    /// Claims a job while respecting which sources the worker supports.
+    /// `claim` remains the conservative behavior for existing callers.
+    pub fn claim_with_sources(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        self.claim_with_replica(
+            worker_id,
+            now,
+            supports_nzb_source,
+            supports_hoster_source,
+            true,
+        )
+    }
+
+    /// Old workers can still take fresh jobs and repair jobs they have never
+    /// held. A repair must not reuse a completed checkpoint on its old worker.
+    pub fn claim_with_replica(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+        fresh_checkpoint: bool,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        match self.claim_for_worker(
+            worker_id,
+            now,
+            supports_nzb_source,
+            supports_hoster_source,
+            fresh_checkpoint,
+        )? {
+            ClaimOutcome::Assigned(a) => Ok(Some(a)),
+            ClaimOutcome::Empty | ClaimOutcome::Outdated { .. } => Ok(None),
+        }
+    }
+
+    /// Claims a job if the queue is active and the worker meets
+    /// `min_worker_version` (when configured).
+    pub fn claim_for_worker(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+        fresh_checkpoint: bool,
+    ) -> Result<ClaimOutcome, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Workers only report their status while they can't work, so a claim
+        // is what says one is available again (after a pause, rest, quota or
+        // restart). Without this the panel kept showing the last "paused"
+        // until a job was handed out, forever if the queue was paused or empty.
+        tx.execute(
+            "UPDATE workers SET status = 'available', status_detail = NULL
+             WHERE id = ?1 AND NOT EXISTS (
+               SELECT 1 FROM assignments
+               WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2)",
+            params![worker_id, now],
+        )?;
+        let min_version: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_MIN_WORKER_VERSION],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(min_ver) = min_version.filter(|v| reborn_protocol::parse_version(v).is_some()) {
+            let worker_ver: String = tx
+                .query_row(
+                    "SELECT app_version FROM workers WHERE id = ?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            if !reborn_protocol::version_meets_minimum(&worker_ver, &min_ver) {
+                tx.commit()?;
+                return Ok(ClaimOutcome::Outdated {
+                    min_version: min_ver,
+                });
+            }
+        }
+        let paused = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'queue_paused'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1");
+        if paused {
+            tx.commit()?;
+            return Ok(ClaimOutcome::Empty);
+        }
+        // One active job per worker.
+        let busy: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM assignments WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2",
+            params![worker_id, now],
+            |r| r.get(0),
+        )?;
+        if busy > 0 {
+            return Ok(ClaimOutcome::Empty);
+        }
+        let job = Self::next_job(
+            &tx,
+            worker_id,
+            supports_nzb_source,
+            supports_hoster_source,
+            fresh_checkpoint,
+        )?;
+        let Some((job_id, link, attempts)) = job else {
+            tx.commit()?;
+            return Ok(ClaimOutcome::Empty);
+        };
+        let replica_generation = tx.query_row(
+            "SELECT replica_generation FROM jobs WHERE id = ?1",
+            [&job_id],
+            |r| r.get(0),
+        )?;
+        let assignment_id = new_id();
+        let lease_token = format!("lse_{}", random_token());
+        let attempt = attempts + 1;
+        let expires = now + self.settings.lease_secs;
+        tx.execute(
+            "INSERT INTO assignments (id, job_id, worker_id, lease_token_hash, attempt, state, assigned_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+            params![assignment_id, job_id, worker_id, hash_token(&lease_token), attempt, now, expires],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = 'assigned', attempts = ?2, worker_id = ?3, updated_at = ?4 WHERE id = ?1",
+            params![job_id, attempt, worker_id, now],
+        )?;
+        tx.execute(
+            "UPDATE workers SET status = 'transferring', status_detail = NULL WHERE id = ?1",
+            [worker_id],
+        )?;
+        Self::event(
+            &tx,
+            now,
+            Some(&job_id),
+            Some(worker_id),
+            "assigned",
+            Some(&format!("attempt {attempt}")),
+        );
+        tx.commit()?;
+        Ok(ClaimOutcome::Assigned(ClaimedAssignment {
+            assignment: reborn_protocol::Assignment {
+                job_id,
+                assignment_id,
+                lease_token,
+                attempt: attempt as u32,
+                link,
+                assigned_at: now,
+                lease_expires_at: expires,
+                heartbeat_interval_secs: self.settings.heartbeat_secs,
+                replica_generation,
+            },
+        }))
+    }
+
+    /// Validates the fencing triple and returns the job id.
+    fn check_lease(
+        tx: &Connection,
+        worker_id: &str,
+        assignment_id: &str,
+        lease_token: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let row: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT job_id, worker_id, state, expires_at FROM assignments WHERE id = ?1 AND lease_token_hash = ?2",
+                params![assignment_id, hash_token(lease_token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((job, w, state, exp)) if w == worker_id && state == "active" && exp > now => {
+                Ok(job)
+            }
+            Some((_, w, _, _)) if w != worker_id => Err(StoreError::Unauthorized),
+            _ => Err(StoreError::LeaseInvalid),
+        }
+    }
+
+    /// Renews the lease and records progress. `Err(LeaseInvalid)` means the
+    /// worker must stop posting at once.
+    pub fn heartbeat(
+        &self,
+        worker_id: &str,
+        assignment_id: &str,
+        lease_token: &str,
+        p: &reborn_protocol::ProgressReport,
+        source_id: Option<&str>,
+        now: i64,
+    ) -> Result<(i64, Option<reborn_protocol::StopReason>), StoreError> {
+        self.heartbeat_titled(
+            worker_id,
+            assignment_id,
+            lease_token,
+            p,
+            source_id,
+            None,
+            now,
+        )
+    }
+
+    /// [`Store::heartbeat`] that also records the job's display title (the
+    /// main file name, kept from the first report that has one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn heartbeat_titled(
+        &self,
+        worker_id: &str,
+        assignment_id: &str,
+        lease_token: &str,
+        p: &reborn_protocol::ProgressReport,
+        source_id: Option<&str>,
+        title: Option<&str>,
+        now: i64,
+    ) -> Result<(i64, Option<reborn_protocol::StopReason>), StoreError> {
+        let title = title.and_then(clean_title);
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, assignment_id, lease_token, now)?;
+        let expires = now + self.settings.lease_secs;
+        // Upload speed since the previous heartbeat (or since the assignment
+        // started). Same second: keep the last figure; the counter went back
+        // (the worker restarted the file), or a heartbeat but no counter yet
+        // (an upload running when the coordinator was upgraded): unknown, 0.
+        tx.execute(
+            "UPDATE assignments SET expires_at = ?2, last_heartbeat = ?3,
+                upload_bps = CASE
+                    WHEN last_heartbeat IS NOT NULL AND hb_bytes_uploaded IS NULL THEN 0
+                    WHEN ?3 = COALESCE(last_heartbeat, assigned_at) THEN upload_bps
+                    WHEN ?3 > COALESCE(last_heartbeat, assigned_at) AND ?4 >= COALESCE(hb_bytes_uploaded, 0)
+                        THEN (?4 - COALESCE(hb_bytes_uploaded, 0)) / (?3 - COALESCE(last_heartbeat, assigned_at))
+                    ELSE 0 END,
+                hb_bytes_uploaded = ?4
+             WHERE id = ?1",
+            params![
+                assignment_id,
+                expires,
+                now,
+                saturating_i64(p.bytes_uploaded)
+            ],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = 'running', bytes_total = ?2, bytes_confirmed = ?3, updated_at = ?4,
+                source_id = COALESCE(?5, source_id), title = COALESCE(title, ?6) WHERE id = ?1",
+            params![job, p.bytes_total as i64, p.bytes_confirmed as i64, now, source_id, title],
+        )?;
+        // Content already published by another job (same provider id)?
+        let mut stop = None;
+        if let Some(sid) = source_id {
+            let other: Option<String> = tx
+                .query_row(
+                    "SELECT j.id FROM jobs j JOIN nzbs n ON n.id = j.nzb_id
+                     WHERE j.source_id = ?1 AND j.id != ?2 AND j.state IN ('completed','reused')
+                       AND n.state IN ('complete','verified') LIMIT 1",
+                    params![sid, job],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(o) = other {
+                tx.execute(
+                    "UPDATE jobs SET state = 'reused', nzb_id = o.nzb_id, completed_at = ?3, updated_at = ?3,
+                        kind = COALESCE(jobs.kind, o.kind), tmdb_id = COALESCE(jobs.tmdb_id, o.tmdb_id),
+                        season = COALESCE(jobs.season, o.season), episode = COALESCE(jobs.episode, o.episode),
+                        quality = COALESCE(jobs.quality, o.quality), audio = COALESCE(jobs.audio, o.audio)
+                     FROM (SELECT nzb_id, kind, tmdb_id, season, episode, quality, audio FROM jobs WHERE id = ?2) AS o
+                     WHERE jobs.id = ?1",
+                    params![job, o, now],
+                )?;
+                tx.execute(
+                    "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+                    params![assignment_id, now],
+                )?;
+                Self::event(&tx, now, Some(&job), Some(worker_id), "reused", Some(&o));
+                stop = Some(reborn_protocol::StopReason::AlreadyAvailable);
+            }
+        }
+        tx.commit()?;
+        Ok((expires, stop))
+    }
+
+    /// Two-phase pre-upload binary duplicate detector.
+    ///
+    /// * **Phase 1** (sizes only, no `sample_hash` yet): runs read-only index
+    ///   lookups against `catalog_size_sample`. Returns `Unique` immediately if
+    ///   any file size has no healthy catalog match (zero source bytes read).
+    ///   Returns `NeedSamples` only when every file size matches at least one
+    ///   healthy catalog entry with a `sample_hash`.
+    /// * **Phase 2** (`sample_hash` supplied for every file): checks whether a
+    ///   single healthy NZB (`complete`/`verified`) has the exact same multiset
+    ///   of `(size, sample_hash)`. If so, marks the job `reused`, releases the
+    ///   assignment atomically, and returns `Reused`.
+    pub fn check_duplicate(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::DuplicateCheckRequest,
+        now: i64,
+    ) -> Result<reborn_protocol::DuplicateStatus, StoreError> {
+        use reborn_protocol::DuplicateStatus;
+        if req.files.is_empty() {
+            return Ok(DuplicateStatus::Unique);
+        }
+        if req.files.len() > 1024 {
+            return Err(StoreError::Invalid("too many files".into()));
+        }
+        for f in &req.files {
+            if let Some(h) = &f.sample_hash
+                && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StoreError::Invalid("invalid sample_hash".into()));
+            }
+        }
+
+        let all_have_samples = req.files.iter().all(|f| f.sample_hash.is_some());
+        if !all_have_samples {
+            // Phase 1: fast read-only check on exact file sizes.
+            let c = self.conn.lock().unwrap();
+            let job = Self::check_lease(&c, worker_id, &req.assignment_id, &req.lease_token, now)?;
+            let mut stmt = c.prepare_cached(
+                "SELECT 1 FROM catalog_files c
+                 JOIN nzbs n ON n.id = c.nzb_id
+                 WHERE c.size = ?1 AND c.sample_hash IS NOT NULL
+                   AND n.state IN ('complete','verified')
+                   AND (c.job_id IS NULL OR c.job_id != ?2)
+                 LIMIT 1",
+            )?;
+            for f in &req.files {
+                let exists = stmt
+                    .query_row(params![f.size as i64, job], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    return Ok(DuplicateStatus::Unique);
+                }
+            }
+            return Ok(DuplicateStatus::NeedSamples);
+        }
+
+        // Phase 2: exact multiset verification on (size, sample_hash).
+        let mut wanted: Vec<(i64, String)> = req
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.size as i64,
+                    f.sample_hash.as_deref().unwrap().to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        wanted.sort_unstable();
+        let (anchor_size, anchor_hash) = wanted.last().unwrap();
+
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+
+        let candidates: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT c.nzb_id
+                 FROM catalog_files c
+                 JOIN nzbs n ON n.id = c.nzb_id
+                 WHERE c.size = ?1 AND c.sample_hash = ?2
+                   AND n.state IN ('complete','verified')
+                   AND (c.job_id IS NULL OR c.job_id != ?3)
+                 LIMIT 32",
+            )?;
+            let rows = stmt.query_map(params![anchor_size, anchor_hash, job], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut matched_nzb: Option<String> = None;
+        {
+            let mut files_stmt =
+                tx.prepare_cached("SELECT size, sample_hash FROM catalog_files WHERE nzb_id = ?1")?;
+            for cand_nzb in candidates {
+                let rows = files_stmt.query_map([&cand_nzb], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                let mut cand_files = Vec::with_capacity(wanted.len());
+                let mut complete = true;
+                for row in rows {
+                    let (sz, sh) = row?;
+                    let Some(sh) = sh else {
+                        complete = false;
+                        break;
+                    };
+                    cand_files.push((sz, sh));
+                }
+                if !complete || cand_files.len() != wanted.len() {
+                    continue;
+                }
+                cand_files.sort_unstable();
+                if cand_files == wanted {
+                    matched_nzb = Some(cand_nzb);
+                    break;
+                }
+            }
+        }
+
+        let Some(matched_nzb) = matched_nzb else {
+            return Ok(DuplicateStatus::Unique);
+        };
+
+        // Check if job and matched catalog disagree on TMDB (informational warning only).
+        let job_tmdb: Option<i64> = tx
+            .query_row("SELECT tmdb_id FROM jobs WHERE id = ?1", [&job], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        #[derive(Default)]
+        struct CatMeta {
+            kind: Option<String>,
+            tmdb_id: Option<i64>,
+            season: Option<i64>,
+            episode: Option<i64>,
+            quality: Option<String>,
+            audio: Option<String>,
+        }
+        let cat_meta = tx
+            .query_row(
+                "SELECT kind, tmdb_id, season, episode, quality, audio
+                 FROM catalog_files WHERE nzb_id = ?1 LIMIT 1",
+                [&matched_nzb],
+                |r| {
+                    Ok(CatMeta {
+                        kind: r.get(0)?,
+                        tmdb_id: r.get(1)?,
+                        season: r.get(2)?,
+                        episode: r.get(3)?,
+                        quality: r.get(4)?,
+                        audio: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        if let (Some(jt), Some(ct)) = (job_tmdb, cat_meta.tmdb_id)
+            && jt != ct
+        {
+            Self::event(
+                &tx,
+                now,
+                Some(&job),
+                Some(worker_id),
+                "reused_tmdb_mismatch",
+                Some(&format!("job={jt} catalog={ct} nzb={matched_nzb}")),
+            );
+        }
+        let total_bytes: i64 = req
+            .files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size))
+            .min(i64::MAX as u64) as i64;
+        tx.execute(
+            "UPDATE jobs SET state = 'reused', nzb_id = ?2, completed_at = ?3, updated_at = ?3,
+                bytes_total = CASE WHEN bytes_total = 0 THEN ?10 ELSE bytes_total END,
+                kind = COALESCE(kind, ?4), tmdb_id = COALESCE(tmdb_id, ?5),
+                season = COALESCE(season, ?6), episode = COALESCE(episode, ?7),
+                quality = COALESCE(quality, ?8), audio = COALESCE(audio, ?9)
+             WHERE id = ?1",
+            params![
+                job,
+                matched_nzb,
+                now,
+                cat_meta.kind,
+                cat_meta.tmdb_id,
+                cat_meta.season,
+                cat_meta.episode,
+                cat_meta.quality,
+                cat_meta.audio,
+                total_bytes,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+            params![req.assignment_id, now],
+        )?;
+        Self::event(
+            &tx,
+            now,
+            Some(&job),
+            Some(worker_id),
+            "reused",
+            Some(&format!("sample:{matched_nzb}")),
+        );
+        tx.commit()?;
+        Ok(DuplicateStatus::Reused)
+    }
+
+    /// Stores the NZB and completes the job. Idempotent: repeating the same
+    /// completion for an already-completed assignment succeeds.
+    pub fn complete(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::CompleteRequest,
+        nzb_dir: &Path,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        self.complete_once(worker_id, req, nzb_dir, now)
+            .map(|(id, _)| id)
+    }
+
+    /// The NZB id if this assignment was already completed (same worker and
+    /// lease token).
+    fn completed_nzb(
+        c: &Connection,
+        worker_id: &str,
+        req: &reborn_protocol::CompleteRequest,
+    ) -> Result<Option<String>, StoreError> {
+        let done: Option<(String, String)> = c
+            .query_row(
+                "SELECT a.state, COALESCE(a.completed_nzb_id, j.nzb_id)
+                 FROM assignments a JOIN jobs j ON j.id = a.job_id
+                 WHERE a.id = ?1 AND a.lease_token_hash = ?2 AND a.worker_id = ?3",
+                params![req.assignment_id, hash_token(&req.lease_token), worker_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(done
+            .filter(|(state, _)| state == "completed")
+            .map(|(_, nzb_id)| nzb_id))
+    }
+
+    /// Like [`Store::complete`]; the flag is `true` only for the call that
+    /// actually completed the job (not for an idempotent repeat).
+    pub fn complete_once(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::CompleteRequest,
+        nzb_dir: &Path,
+        now: i64,
+    ) -> Result<(String, bool), StoreError> {
+        let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
+        if !nzb_matches_completed_files(&nzb, &req.files) {
+            return Err(StoreError::Invalid("file list does not match NZB".into()));
+        }
+        for f in &req.files {
+            if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StoreError::Invalid("invalid sha256".into()));
+            }
+            if let Some(sh) = &f.sample_hash
+                && (sh.len() != 64 || !sh.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StoreError::Invalid("invalid sample_hash".into()));
+            }
+        }
+        // Idempotency: already completed by this same assignment? Checked
+        // before compressing too, so a worker retrying after a timeout gets
+        // its answer at once instead of waiting for another compression.
+        {
+            let c = self.conn.lock().unwrap();
+            if let Some(nzb_id) = Self::completed_nzb(&c, worker_id, req)? {
+                return Ok((nzb_id, false));
+            }
+            Self::check_lease(&c, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        }
+        // Compressed outside the database lock (0.05 s for the NZB of a
+        // 10 GB file, 0.6 s for a 215 GB upload; see `nzb_storage`).
+        let stored = crate::nzb_storage::compress(req.nzb_xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let nzb_id = new_id();
+        let xml_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(req.nzb_xml.as_bytes()));
+        std::fs::create_dir_all(nzb_dir)
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let path = nzb_dir.join(crate::nzb_storage::file_name(&nzb_id));
+        std::fs::write(&path, &stored).map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let result = (|| {
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(id) = Self::completed_nzb(&tx, worker_id, req)? {
+                return Ok((id, false));
+            }
+            let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+            tx.execute(
+                "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at)
+                 VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
+                params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
+            )?;
+            enqueue_replica(
+                &tx,
+                &nzb_id,
+                nzb.files.iter().map(|f| f.segments.len()).sum(),
+                now.saturating_add(3600),
+            )?;
+            // The catalog entries take what the job is (set at import), plus any
+            // streaming container probe metadata the worker extracted before sanitization.
+            let job_has_tmdb: Option<i64> = tx
+                .query_row("SELECT tmdb_id FROM jobs WHERE id = ?1", [&job], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            fn clip_str(s: &str, max_chars: usize) -> String {
+                s.chars().take(max_chars).collect()
+            }
+            fn sanitize_media_info(
+                m: &reborn_protocol::FileMediaInfo,
+            ) -> reborn_protocol::FileMediaInfo {
+                reborn_protocol::FileMediaInfo {
+                    width: m.width.clamp(0, 65535),
+                    height: m.height.clamp(0, 65535),
+                    video_codec: clip_str(&m.video_codec, 64),
+                    hdr_format: clip_str(&m.hdr_format, 64),
+                    audio: m
+                        .audio
+                        .iter()
+                        .take(32)
+                        .map(|a| reborn_protocol::AudioStreamInfo {
+                            codec: clip_str(&a.codec, 64),
+                            channels: a.channels.clamp(0, 64),
+                            language: clip_str(&a.language, 32),
+                        })
+                        .collect(),
+                    subtitles: m
+                        .subtitles
+                        .iter()
+                        .take(64)
+                        .map(|s| reborn_protocol::SubtitleStreamInfo {
+                            language: clip_str(&s.language, 32),
+                            forced: s.forced,
+                        })
+                        .collect(),
+                    duration_secs: m.duration_secs.filter(|&d| d <= 864_000),
+                    container_title: clip_str(&m.container_title, 512),
+                    container_ext: clip_str(&m.container_ext, 16),
+                }
+            }
+            for f in &req.files {
+                let safe_media = f.media_info.as_ref().map(sanitize_media_info);
+                let safe_path: Vec<String> = f
+                    .original_path
+                    .iter()
+                    .take(8)
+                    .map(|p| clip_str(p, 256))
+                    .collect();
+                let media_json = safe_media
+                    .as_ref()
+                    .and_then(|m| serde_json::to_string(m).ok());
+                let path_json = (!safe_path.is_empty())
+                    .then(|| serde_json::to_string(&safe_path).ok())
+                    .flatten();
+                let duration_secs = safe_media
+                    .as_ref()
+                    .and_then(|m| m.duration_secs)
+                    .map(|d| d as i64);
+                let (match_source, match_status) = if job_has_tmdb.is_some() {
+                    ("csv", "confirmed")
+                } else {
+                    ("unidentified", "unidentified")
+                };
+                let sha_lower = f.sha256.to_ascii_lowercase();
+                let sample_lower = f.sample_hash.as_deref().map(str::to_ascii_lowercase);
+                tx.execute(
+                "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, sample_hash, provenance,
+                    confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio,
+                    media_info_json, original_path_json, duration_secs, match_source, match_status)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'local_generated', 'confirmed', ?8, ?9,
+                    kind, tmdb_id, season, episode, quality, audio, ?10, ?11, ?12, ?13, ?14
+                 FROM jobs WHERE id = ?1",
+                params![
+                    job,
+                    nzb_id,
+                    f.original_name,
+                    f.publish_name,
+                    f.size as i64,
+                    sha_lower,
+                    sample_lower,
+                    worker_id,
+                    now,
+                    media_json,
+                    path_json,
+                    duration_secs,
+                    match_source,
+                    match_status,
+                ],
+            )?;
+                let catalog_file_id = tx.last_insert_rowid();
+                // Backfill sample_hash on legacy catalog rows sharing the exact
+                // cryptographic (sha256, size) using the existing `catalog_sha` index.
+                if let Some(sh) = &sample_lower {
+                    tx.execute(
+                        "UPDATE catalog_files SET sample_hash = ?1
+                         WHERE sha256 = ?2 AND size = ?3 AND sample_hash IS NULL",
+                        params![sh, sha_lower, f.size as i64],
+                    )?;
+                }
+                let detail = f.media_info.as_ref().map(|m| {
+                    format!(
+                        "{}x{} {} dur={:?}s title={:?}",
+                        m.width, m.height, m.video_codec, m.duration_secs, m.container_title
+                    )
+                });
+                tx.execute(
+                "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+                 VALUES (?1, ?2, 'registered', ?3, ?4, ?5, ?6)",
+                params![
+                    catalog_file_id,
+                    nzb_id,
+                    f.original_name,
+                    match_source,
+                    detail,
+                    now,
+                ],
+            )?;
+            }
+            let uploaded_i64 = saturating_i64(req.bytes_uploaded);
+            tx.execute(
+                "UPDATE assignments
+                 SET state = 'completed',
+                     ended_at = ?2,
+                     completed_nzb_id = ?3,
+                     upload_bps = CASE
+                         WHEN last_heartbeat IS NOT NULL AND hb_bytes_uploaded IS NULL THEN upload_bps
+                         WHEN ?2 > COALESCE(last_heartbeat, assigned_at)
+                              AND ?4 > COALESCE(hb_bytes_uploaded, 0)
+                             THEN (?4 - COALESCE(hb_bytes_uploaded, 0)) / (?2 - COALESCE(last_heartbeat, assigned_at))
+                         ELSE upload_bps END,
+                     hb_bytes_uploaded = ?4
+                 WHERE id = ?1",
+                params![req.assignment_id, now, nzb_id, uploaded_i64],
+            )?;
+            let completed_bps: i64 = tx.query_row(
+                "SELECT upload_bps FROM assignments WHERE id = ?1",
+                [&req.assignment_id],
+                |r| r.get(0),
+            )?;
+            // Display title: the main (largest) file, unless a heartbeat set one.
+            let title = req
+                .files
+                .iter()
+                .max_by_key(|f| f.size)
+                .and_then(|f| clean_title(&f.original_name));
+            tx.execute(
+            "UPDATE jobs SET state = 'completed', nzb_id = ?2, completed_at = ?3, updated_at = ?3,
+                source_id = COALESCE(?4, source_id), bytes_confirmed = bytes_total,
+                title = COALESCE(title, ?5) WHERE id = ?1",
+            params![job, nzb_id, now, req.source_id, title],
+        )?;
+            tx.execute(
+            "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_downloaded = bytes_downloaded + ?2,
+                bytes_uploaded = bytes_uploaded + ?3, status = 'available',
+                last_upload_bps = CASE WHEN ?4 > 0 THEN ?4 ELSE last_upload_bps END,
+                last_upload_bps_at = CASE WHEN ?4 > 0 THEN ?5 ELSE last_upload_bps_at END
+             WHERE id = ?1",
+            params![
+                worker_id,
+                req.bytes_downloaded as i64,
+                req.bytes_uploaded as i64,
+                completed_bps,
+                now,
+            ],
+        )?;
+            Self::event(
+                &tx,
+                now,
+                Some(&job),
+                Some(worker_id),
+                "completed",
+                Some(&nzb_id),
+            );
+            tx.commit()?;
+            Ok((nzb_id, true))
+        })();
+        if !matches!(&result, Ok((_, true))) {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    pub fn fail(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::FailRequest,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        let err = reborn_core::redact(&req.error)
+            .chars()
+            .take(500)
+            .collect::<String>();
+        tx.execute(
+            "UPDATE assignments SET state = 'failed', ended_at = ?2 WHERE id = ?1",
+            params![req.assignment_id, now],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = CASE WHEN ?2 AND attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
+                last_error = ?3, worker_id = NULL, updated_at = ?4 WHERE id = ?1",
+            params![job, req.retryable, err, now],
+        )?;
+        tx.execute(
+            "UPDATE workers SET jobs_failed = jobs_failed + 1 WHERE id = ?1",
+            [worker_id],
+        )?;
+        Self::event(&tx, now, Some(&job), Some(worker_id), "failed", Some(&err));
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Expires leases past their deadline and requeues their jobs (or fails
+    /// them when out of attempts). Returns the number of expired leases.
+    pub fn reap_expired(&self, now: i64) -> Result<usize, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired: Vec<(String, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, job_id FROM assignments WHERE state = 'active' AND expires_at <= ?1",
+            )?;
+            st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (a, job) in &expired {
+            tx.execute(
+                "UPDATE assignments SET state = 'expired', ended_at = ?2 WHERE id = ?1",
+                params![a, now],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
+                    last_error = 'lease expired (worker stopped responding)', worker_id = NULL, updated_at = ?2
+                 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![job, now],
+            )?;
+            Self::event(&tx, now, Some(job), None, "lease_expired", Some(a));
+        }
+        tx.commit()?;
+        Ok(expired.len())
+    }
+
+    // ───────────── NZB / catalog / stats ─────────────
+
+    pub fn nzb_path(&self, nzb_dir: &Path, id: &str) -> Result<std::path::PathBuf, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let exists: Option<String> = c
+            .query_row("SELECT id FROM nzbs WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        let id = exists.ok_or(StoreError::NotFound)?;
+        drop(c);
+        // ids are generated by us ([a-z2-7]); never derived from user input.
+        Ok(crate::nzb_storage::stored_path(nzb_dir, &id))
+    }
+
+    /// Imports an NZB that was not generated by our workers. `provenance` is
+    /// `manual_import` or `indexer`; `confidence` starts as `unverified` (or
+    /// `probable` after evaluation) and only becomes `confirmed` through a
+    /// verification or an explicit admin review.
+    pub fn import_nzb(
+        &self,
+        xml: &str,
+        provenance: &str,
+        indexer: Option<&str>,
+        confidence: &str,
+        nzb_dir: &Path,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        if !["manual_import", "indexer"].contains(&provenance)
+            || !["unverified", "probable"].contains(&confidence)
+        {
+            return Err(StoreError::Invalid("invalid provenance/confidence".into()));
+        }
+        let nzb = reborn_nzb::Nzb::parse(xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
+        let id = new_id();
+        let stored = crate::nzb_storage::compress(xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        std::fs::create_dir_all(nzb_dir).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        std::fs::write(nzb_dir.join(crate::nzb_storage::file_name(&id)), stored)
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO nzbs (id, provenance, state, indexer, size, xml_sha256, created_at) VALUES (?1, ?2, 'complete', ?3, ?4, ?5, ?6)",
+            params![id, provenance, indexer, xml.len() as i64, data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(xml.as_bytes())), now],
+        )?;
+        enqueue_replica(
+            &tx,
+            &id,
+            nzb.files.iter().map(|f| f.segments.len()).sum(),
+            now.saturating_add(3600),
+        )?;
+        for f in &nzb.files {
+            let name = f
+                .subject
+                .split('"')
+                .nth(1)
+                .unwrap_or(&f.subject)
+                .to_string();
+            tx.execute(
+                "INSERT INTO catalog_files (nzb_id, original_name, publish_name, size, provenance, confidence, published_at)
+                 VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, f.segments.iter().map(|s| s.bytes).sum::<u64>() as i64, provenance, confidence, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Manual review result for a catalog entry. Confirming requires the
+    /// SHA-256 established by the reviewer's verification.
+    pub fn review_catalog(
+        &self,
+        id: i64,
+        confirm: bool,
+        sha256: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let n = if confirm {
+            let sha = sha256
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    StoreError::Invalid("a verified sha256 is required to confirm".into())
+                })?;
+            self.conn.lock().unwrap().execute(
+                "UPDATE catalog_files SET confidence = 'confirmed', sha256 = ?2, last_verified_at = ?3 WHERE id = ?1",
+                params![id, sha.to_ascii_lowercase(), now],
+            )?
+        } else {
+            self.conn.lock().unwrap().execute(
+                "UPDATE catalog_files SET confidence = 'unverified', last_verified_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?
+        };
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Removes a catalog entry (e.g. a bad upload). When it was the last entry
+    /// of its NZB, the NZB record goes too and the jobs that pointed to it are
+    /// marked failed so they can be retried. Returns the id of the removed NZB,
+    /// whose file the caller deletes.
+    pub fn delete_catalog(&self, id: i64, now: i64) -> Result<Option<String>, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let (nzb_id, name): (String, String) = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        tx.execute("DELETE FROM catalog_files WHERE id = ?1", [id])?;
+        let left: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM catalog_files WHERE nzb_id = ?1",
+            [&nzb_id],
+            |r| r.get(0),
+        )?;
+        let removed = if left == 0 {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', nzb_id = NULL, last_error = 'removed from catalog',
+                    completed_at = NULL, updated_at = ?2
+                 WHERE nzb_id = ?1 AND state IN ('completed','reused')",
+                params![nzb_id, now],
+            )?;
+            tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb_id])?;
+            Some(nzb_id)
+        } else {
+            None
+        };
+        Self::event(&tx, now, None, None, "catalog_deleted", Some(&name));
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn catalog(
+        &self,
+        search: Option<&str>,
+        confidence: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CatalogRow>, StoreError> {
+        self.catalog_in(search, confidence, None, limit)
+    }
+
+    /// Like [`Store::catalog`], optionally only films or only series.
+    pub fn catalog_in(
+        &self,
+        search: Option<&str>,
+        confidence: Option<&str>,
+        kind: Option<Kind>,
+        limit: i64,
+    ) -> Result<Vec<CatalogRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(&format!(
+            "SELECT {CATALOG_COLUMNS}
+             FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
+               AND (?2 IS NULL OR confidence = ?2) AND (?4 IS NULL OR kind = ?4)
+             ORDER BY published_at DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map(
+            params![
+                search,
+                confidence,
+                limit.clamp(1, 1000),
+                kind.map(Kind::as_str)
+            ],
+            catalog_row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Persistent audit events for the catalog (all entries or filtered by `catalog_file_id`).
+    pub fn catalog_events(
+        &self,
+        catalog_file_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<CatalogEventRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, catalog_file_id, nzb_id, event_type, original_name, normalized_name, match_source, detail, created_at
+             FROM catalog_events
+             WHERE (?1 IS NULL OR catalog_file_id = ?1)
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![catalog_file_id, limit.clamp(1, 500)], |r| {
+            Ok(CatalogEventRow {
+                id: r.get(0)?,
+                catalog_file_id: r.get(1)?,
+                nzb_id: r.get(2)?,
+                event_type: r.get(3)?,
+                original_name: r.get(4)?,
+                normalized_name: r.get(5)?,
+                match_source: r.get(6)?,
+                detail: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Catalog entries that either lack `tmdb_id` (not yet checked) or have a
+    /// `tmdb_id` whose Palantir `normalized_name` has not been computed yet.
+    pub fn catalog_needing_normalization(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CatalogPendingItem>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let now = crate::api::now();
+        let mut st = c.prepare(
+            "SELECT cf.id, cf.nzb_id, cf.original_name, cf.original_path_json, cf.size, cf.kind, cf.tmdb_id,
+                cf.season, cf.episode, cf.quality, cf.audio, cf.media_info_json, cf.match_source, cf.normalized_name
+             FROM catalog_files cf
+             LEFT JOIN tmdb_meta tm ON tm.kind = cf.kind AND tm.tmdb_id = cf.tmdb_id
+             WHERE cf.normalized_name IS NULL
+               AND cf.match_status NOT IN ('needs_review', 'skipped')
+               AND COALESCE(cf.match_source, '') NOT IN ('unidentified_checked', 'skipped_non_video')
+               AND (cf.tmdb_id IS NULL OR tm.status IS NULL OR tm.status = 'ok'
+                    OR (tm.status = 'error' AND COALESCE(tm.retry_at, 0) <= ?2))
+             ORDER BY cf.id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit as i64, now], Self::pending_item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn catalog_pending_item(&self, id: i64) -> Result<Option<CatalogPendingItem>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, nzb_id, original_name, original_path_json, size, kind, tmdb_id, season, episode,
+                quality, audio, media_info_json, match_source, normalized_name
+             FROM catalog_files WHERE id = ?1",
+            [id],
+            Self::pending_item_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn pending_item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogPendingItem> {
+        let path_json: Option<String> = r.get(3)?;
+        let media_json: Option<String> = r.get(11)?;
+        Ok(CatalogPendingItem {
+            id: r.get(0)?,
+            nzb_id: r.get(1)?,
+            original_name: r.get(2)?,
+            original_path: path_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default(),
+            size: r.get::<_, i64>(4)?.max(0) as u64,
+            kind: kind_at(r, 5)?,
+            tmdb_id: r.get(6)?,
+            season: r.get(7)?,
+            episode: r.get(8)?,
+            quality: r.get(9)?,
+            audio: r.get(10)?,
+            media_info: media_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok()),
+            match_source: r.get(12)?,
+            normalized_name: r.get(13)?,
+        })
+    }
+
+    /// Reads cached TMDB title/year/runtime/episode_name from SQLite if `status = 'ok'`.
+    pub fn tmdb_cached_info(
+        &self,
+        kind: Kind,
+        tmdb_id: i64,
+        season: Option<i64>,
+        episode: Option<i64>,
+    ) -> Result<Option<CachedTmdbMeta>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let row: Option<(String, Option<i32>, Option<i64>)> = c
+            .query_row(
+                "SELECT title, year, runtime_mins FROM tmdb_meta
+                 WHERE kind = ?1 AND tmdb_id = ?2 AND status = 'ok' AND title IS NOT NULL",
+                params![kind.as_str(), tmdb_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((title, year, runtime_mins)) = row else {
+            return Ok(None);
+        };
+        let episode_name = if let (Kind::Series, Some(s), Some(e)) = (kind, season, episode) {
+            c.query_row(
+                "SELECT name FROM tmdb_episode
+                 WHERE tmdb_id = ?1 AND season = ?2 AND episode = ?3 AND status = 'ok'",
+                params![tmdb_id, s, e],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        Ok(Some(CachedTmdbMeta {
+            title,
+            year,
+            runtime_mins,
+            episode_name,
+        }))
+    }
+
+    /// Persists automatic identification, Palantir `normalized_name`, warnings
+    /// and an audit row in `catalog_events`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_catalog_identification(
+        &self,
+        id: i64,
+        kind: Option<Kind>,
+        tmdb_id: Option<i64>,
+        season: Option<i64>,
+        episode: Option<i64>,
+        normalized_name: Option<&str>,
+        match_source: &str,
+        match_status: &str,
+        warnings: &[String],
+        event_type: &str,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nzb_id, original_name)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let warnings_json = (!warnings.is_empty())
+            .then(|| serde_json::to_string(warnings).ok())
+            .flatten();
+        let clear_se = matches!(kind, Some(Kind::Movie));
+        tx.execute(
+            "UPDATE catalog_files
+             SET kind = COALESCE(?2, kind),
+                 tmdb_id = COALESCE(?3, tmdb_id),
+                 season = CASE WHEN ?10 THEN NULL ELSE COALESCE(?4, season) END,
+                 episode = CASE WHEN ?10 THEN NULL ELSE COALESCE(?5, episode) END,
+                 normalized_name = COALESCE(?6, normalized_name),
+                 match_source = ?7,
+                 match_status = ?8,
+                 warnings_json = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                kind.map(Kind::as_str),
+                tmdb_id,
+                season,
+                episode,
+                normalized_name,
+                match_source,
+                match_status,
+                warnings_json,
+                clear_se,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, normalized_name, match_source, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                nzb_id,
+                event_type,
+                original_name,
+                normalized_name,
+                match_source,
+                detail,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Confirmed catalog entry with exactly this SHA-256 and size.
+    pub fn find_confirmed(
+        &self,
+        sha256: &str,
+        size: u64,
+    ) -> Result<Option<CatalogRow>, StoreError> {
+        Ok(self
+            .catalog(Some(sha256), Some("confirmed"), 50)?
+            .into_iter()
+            .find(|r| r.size == size as i64))
+    }
+
+    pub fn stats(&self, now: i64, offline_after: i64) -> Result<Stats, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let q = |sql: &str| -> Result<i64, StoreError> {
+            Ok(c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))?
+                .unwrap_or(0))
+        };
+        let online = format!("revoked = 0 AND last_seen > {}", now - offline_after);
+        Ok(Stats {
+            workers_registered: q("SELECT COUNT(*) FROM workers WHERE revoked = 0")?,
+            workers_connected: q(&format!("SELECT COUNT(*) FROM workers WHERE {online}"))?,
+            workers_available: q(&format!(
+                "SELECT COUNT(*) FROM workers WHERE {online} AND status = 'available'"
+            ))?,
+            workers_resting: q(&format!(
+                "SELECT COUNT(*) FROM workers WHERE {online} AND status = 'resting'"
+            ))?,
+            jobs_pending: q("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')")?,
+            jobs_active: q("SELECT COUNT(*) FROM jobs WHERE state IN ('assigned','running')")?,
+            jobs_completed: q("SELECT COUNT(*) FROM jobs WHERE state = 'completed'")?,
+            jobs_failed: q("SELECT COUNT(*) FROM jobs WHERE state = 'failed'")?,
+            jobs_reused: q("SELECT COUNT(*) FROM jobs WHERE state = 'reused'")?,
+            files_processed: q(
+                "SELECT COUNT(*) FROM catalog_files WHERE provenance = 'local_generated'",
+            )?,
+            bytes_downloaded: q("SELECT SUM(bytes_downloaded) FROM workers")?,
+            bytes_uploaded: q("SELECT SUM(bytes_uploaded) FROM workers")?,
+            nzbs_generated: q("SELECT COUNT(*) FROM nzbs WHERE provenance = 'local_generated'")?,
+            nzbs_imported: q(
+                "SELECT COUNT(*) FROM nzbs WHERE provenance IN ('manual_import','indexer')",
+            )?,
+            matches_pending_verification: q(
+                "SELECT COUNT(*) FROM catalog_files WHERE confidence = 'probable'",
+            )?,
+            estimated_bytes_saved: q(
+                "SELECT SUM(c.size) FROM jobs j JOIN catalog_files c ON c.nzb_id = j.nzb_id WHERE j.state = 'reused'",
+            )?,
+            queue_paused: c
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'queue_paused'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|v| v == "1"),
+        })
+    }
+
+    // ───────────── admin sessions ─────────────
+
+    pub fn create_session(&self, ttl: i64, now: i64) -> Result<(String, String), StoreError> {
+        let token = random_token();
+        let csrf = random_token();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO admin_sessions (token_hash, csrf, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash_token(&token), csrf, now, now + ttl],
+        )?;
+        Ok((token, csrf))
+    }
+
+    /// Returns the CSRF token of a valid session.
+    pub fn session_csrf(&self, token: &str, now: i64) -> Result<String, StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT csrf FROM admin_sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                params![hash_token(token), now],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::Unauthorized)
+    }
+
+    pub fn delete_session(&self, token: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM admin_sessions WHERE token_hash = ?1",
+            [hash_token(token)],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod claim_capability_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_claim_skips_nzbindex_sources_but_capable_claim_can_take_them() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let token = store.create_enrollment_token("test", 3600, 100).unwrap();
+        let (worker, _) = store
+            .register_worker(&token, "worker", "test", "0.1", 100)
+            .unwrap();
+        let nzb_link = "https://nzbindex.com/download/123e4567-e89b-12d3-a456-426614174000.nzb";
+        store
+            .import_links(&format!("{nzb_link}\nhttps://example.com/older"), 0, 100)
+            .unwrap();
+
+        let ordinary = store.claim(&worker, 100).unwrap().unwrap().assignment;
+        assert_eq!(ordinary.link, "https://example.com/older");
+
+        let (capable_worker, _) = store
+            .register_worker(
+                &store.create_enrollment_token("capable", 3600, 100).unwrap(),
+                "capable",
+                "test",
+                "0.1",
+                100,
+            )
+            .unwrap();
+        let capable = store
+            .claim_with_nzb_source(&capable_worker, 100, true)
+            .unwrap()
+            .unwrap()
+            .assignment;
+        assert_eq!(capable.link, nzb_link);
+    }
+
+    /// Workers report nothing when they become available again, so a claim
+    /// must clear a stale "paused" even when no job is handed out.
+    #[test]
+    fn claim_marks_a_paused_worker_available() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let token = store.create_enrollment_token("test", 3600, 100).unwrap();
+        let (worker, _) = store
+            .register_worker(&token, "worker", "test", "0.1", 100)
+            .unwrap();
+        let status = |s: &Store| {
+            let w = s.list_workers(200, 3600).unwrap();
+            let w = w.into_iter().find(|w| w.id == worker).unwrap();
+            (w.status, w.status_detail)
+        };
+        store
+            .set_worker_status(&worker, "paused", Some("worker stopped"), 100)
+            .unwrap();
+        store.set_queue_paused(true).unwrap();
+        assert!(store.claim(&worker, 110).unwrap().is_none());
+        assert_eq!(status(&store), ("available".into(), None));
+
+        store.set_queue_paused(false).unwrap();
+        store.import_links("https://example.com/a", 0, 120).unwrap();
+        assert!(store.claim(&worker, 130).unwrap().is_some());
+        assert_eq!(status(&store).0, "transferring");
+        // A claim while a job is still leased must not hide "transferring".
+        assert!(store.claim(&worker, 140).unwrap().is_none());
+        assert_eq!(status(&store).0, "transferring");
+    }
+
+    /// A worker with only a Usenet source (no AllDebrid) must never get a
+    /// hoster link, and one with nothing usable gets nothing.
+    #[test]
+    fn usenet_only_workers_never_get_hoster_links() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let nzb_link = "https://nzbindex.com/download/123e4567-e89b-12d3-a456-426614174000.nzb";
+        store
+            .import_links(&format!("https://example.com/first\n{nzb_link}"), 0, 100)
+            .unwrap();
+        let worker = |name: &str| {
+            store
+                .register_worker(
+                    &store.create_enrollment_token(name, 3600, 100).unwrap(),
+                    name,
+                    "test",
+                    "0.1",
+                    100,
+                )
+                .unwrap()
+                .0
+        };
+        let nothing = worker("nothing");
+        assert!(
+            store
+                .claim_with_sources(&nothing, 100, false, false)
+                .unwrap()
+                .is_none()
+        );
+        let usenet = worker("usenet");
+        let got = store
+            .claim_with_sources(&usenet, 100, true, false)
+            .unwrap()
+            .unwrap()
+            .assignment;
+        assert_eq!(got.link, nzb_link);
+        let another = worker("another");
+        assert!(
+            store
+                .claim_with_sources(&another, 100, true, false)
+                .unwrap()
+                .is_none(),
+            "only the hoster link is left"
+        );
+    }
+}
+
+/// Validates that `nzb.files` matches `files` (catalog entries).
+///
+/// * Every `files[*].publish_name` must match a distinct entry in `nzb.files`.
+/// * Any extra NZB entry must be a unique `.par2` companion whose base stem
+///   matches one of the job's non-PAR2 catalog files (so jobs whose source
+///   already included `.par2` files also pass cleanly, while mismatched names
+///   or duplicate companion entries are rejected).
+fn nzb_matches_completed_files(
+    nzb: &reborn_nzb::Nzb,
+    files: &[reborn_protocol::CompletedFile],
+) -> bool {
+    if files.is_empty() || nzb.files.len() < files.len() {
+        return false;
+    }
+    let mut expected: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut catalog_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut allowed_bases: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for f in files {
+        *expected.entry(f.publish_name.as_str()).or_insert(0) += 1;
+        catalog_names.insert(f.publish_name.as_str());
+        if !is_par2_ext(&f.publish_name) {
+            allowed_bases.insert(f.publish_name.as_str());
+            if files.len() == 1
+                && let Some((stem, ext)) = f.publish_name.rsplit_once('.')
+                && !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 8
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                allowed_bases.insert(stem);
+            }
+        }
+    }
+    let mut seen_companions: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for nf in &nzb.files {
+        let name = reborn_nzb::published_file_name(&nf.subject);
+        if let Some(rem) = expected.get_mut(name)
+            && *rem > 0
+        {
+            *rem -= 1;
+            continue;
+        }
+        if catalog_names.contains(name) || !seen_companions.insert(name) {
+            return false;
+        }
+        let Some(base) = par2_companion_base(name) else {
+            return false;
+        };
+        if !allowed_bases.contains(base) {
+            return false;
+        }
+    }
+    expected.values().all(|&rem| rem == 0)
+}
+
+fn is_par2_ext(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("par2"))
+}
+
+/// Extracts `<base>` from `<base>.par2` or `<base>.vol<digits>+<digits>.par2`.
+fn par2_companion_base(name: &str) -> Option<&str> {
+    let (without_ext, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("par2") || without_ext.is_empty() {
+        return None;
+    }
+    if let Some((base, vol)) = without_ext.rsplit_once('.')
+        && let Some(rest) = vol.strip_prefix("vol").or_else(|| vol.strip_prefix("VOL"))
+        && let Some((a, b)) = rest.split_once('+')
+        && !base.is_empty()
+        && !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Some(base);
+    }
+    Some(without_ext)
+}
+
+#[cfg(test)]
+mod par2_match_tests {
+    use super::*;
+    use reborn_nzb::{Nzb, NzbFile, Segment};
+    use reborn_protocol::CompletedFile;
+
+    fn nzb_with(names: &[&str]) -> Nzb {
+        Nzb {
+            meta: vec![],
+            files: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| NzbFile {
+                    poster: "p@x.net".into(),
+                    date: 1,
+                    subject: format!("\"{n}\" yEnc (1/1)"),
+                    groups: vec!["alt.binaries.test".into()],
+                    segments: vec![Segment {
+                        number: 1,
+                        bytes: 10,
+                        message_id: format!("m{i}@x.net"),
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    fn completed(names: &[&str]) -> Vec<CompletedFile> {
+        names
+            .iter()
+            .map(|n| CompletedFile {
+                original_name: (*n).into(),
+                publish_name: (*n).into(),
+                size: 10,
+                sha256: "a".repeat(64),
+                sample_hash: None,
+                original_path: Vec::new(),
+                media_info: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn validates_single_file_with_par2_companions() {
+        let nzb = nzb_with(&["abc.mkv", "abc.par2", "abc.vol0+1.par2", "abc.vol1+2.par2"]);
+        assert!(nzb_matches_completed_files(&nzb, &completed(&["abc.mkv"])));
+    }
+
+    #[test]
+    fn validates_source_containing_preexisting_par2_plus_generated_companions() {
+        // Source release had movie.mkv + movie.par2; worker published both and
+        // generated PAR2 companions for movie.mkv only.
+        let nzb = nzb_with(&[
+            "abc-1.mkv",
+            "abc.par2",
+            "abc-1.mkv.par2",
+            "abc-1.mkv.vol0+1.par2",
+        ]);
+        assert!(nzb_matches_completed_files(
+            &nzb,
+            &completed(&["abc-1.mkv", "abc.par2"])
+        ));
+    }
+
+    #[test]
+    fn rejects_unrelated_or_missing_entries() {
+        let bogus_par2 = nzb_with(&["abc.mkv", "other.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &bogus_par2,
+            &completed(&["abc.mkv"])
+        ));
+        let missing_catalog = nzb_with(&["wrong.mkv", "abc.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &missing_catalog,
+            &completed(&["abc.mkv"])
+        ));
+        let extra_video = nzb_with(&["abc.mkv", "extra.mkv"]);
+        assert!(!nzb_matches_completed_files(
+            &extra_video,
+            &completed(&["abc.mkv"])
+        ));
+        let dup_companion = nzb_with(&["abc.mkv", "abc.par2", "abc.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &dup_companion,
+            &completed(&["abc.mkv"])
+        ));
+        let equal_count_wrong_name = nzb_with(&["wrong.mkv"]);
+        assert!(!nzb_matches_completed_files(
+            &equal_count_wrong_name,
+            &completed(&["abc.mkv"])
+        ));
+        let equal_count_par2_only = nzb_with(&["abc.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &equal_count_par2_only,
+            &completed(&["abc.mkv"])
+        ));
+    }
+}

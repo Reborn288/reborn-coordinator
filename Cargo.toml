@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/coordinator", "crates/release"]
+
+[workspace.package]
+version = "0.1.19"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Shared with the Reborn tool (worker, CLI, desktop). Pinned to one of its
+# release tags: bump the tag in every line at once (see README).
+reborn-core = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-media = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-yenc = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-nzb = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-nntp = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-providers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-provider-alldebrid = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-protocol = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-indexers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-updater = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-testkit = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-worker = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json", "http2", "multipart"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+sha2 = "0.11"
+zstd = "0.13"
+getrandom = "0.4"
+data-encoding = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite_migration = "2.9"
+axum = "0.8"
+jiff = { version = "1.0", features = ["serde"] }
+rust-embed = { version = "8.14", features = ["include-exclude"] }
+mime_guess = "2"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

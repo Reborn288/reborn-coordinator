@@ -1,0 +1,12 @@
+{
+  "name": "@reborn/ui",
+  "private": true,
+  "version": "0.1.19",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": { "typecheck": "tsc --noEmit" },
+  "peerDependencies": { "react": "^19" },
+  "dependencies": { "clsx": "2.1.1", "tailwind-merge": "3.7.1", "class-variance-authority": "0.7.1" },
+  "devDependencies": { "typescript": "5.9.3", "@types/react": "19.3.3" }
+}

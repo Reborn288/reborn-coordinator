@@ -1,0 +1,54 @@
+[package]
+name = "reborn-coordinator"
+description = "Self-hosted coordinator: queue, leases, catalog, NZB storage, admin API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "reborn-coordinator"
+path = "src/main.rs"
+
+[dependencies]
+reborn-core = { workspace = true }
+reborn-media = { workspace = true }
+reborn-nntp = { workspace = true }
+reborn-nzb = { workspace = true }
+reborn-protocol = { workspace = true }
+reborn-provider-alldebrid = { workspace = true }
+reborn-indexers = { workspace = true }
+reborn-providers = { workspace = true }
+reborn-updater = { workspace = true }
+reborn-yenc = { workspace = true }
+reqwest = { workspace = true }
+jiff = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rusqlite = { workspace = true }
+rusqlite_migration = { workspace = true }
+sha2 = { workspace = true }
+zstd = { workspace = true }
+data-encoding = { workspace = true }
+getrandom = { workspace = true }
+rust-embed = { workspace = true }
+mime_guess = { workspace = true }
+futures = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+reborn-core = { workspace = true }
+reborn-testkit = { workspace = true }
+# End-to-end tests run the real worker (pinned with the other shared crates)
+# against this coordinator (tests/worker_e2e.rs).
+reborn-worker = { workspace = true }
+reqwest = { workspace = true }
+tempfile = { workspace = true }

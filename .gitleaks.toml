@@ -1,0 +1,12 @@
+# Gitleaks configuration: default rules plus project allowlist.
+# Only build outputs and dependency caches are excluded; never source files.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Build output and third-party dependencies"
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)dist/''',
+]

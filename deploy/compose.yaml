@@ -1,0 +1,42 @@
+# Coordinator for a small home server. Put it behind an HTTPS reverse proxy
+# (Traefik/Caddy/Nginx, e.g. the one Dokploy provides): it listens on
+# localhost only and never exposes plain HTTP to the network.
+#
+#   mkdir -p secrets && openssl rand -base64 24 > secrets/admin_password && chmod 600 secrets/admin_password
+#   docker compose -f deploy/compose.yaml up -d
+services:
+  coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: coordinator
+    image: reborn-coordinator:local
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      REBORN_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+      REBORN_SECURE_COOKIES: "true"
+      REBORN_TRUST_PROXY: "true"
+    secrets:
+      - admin_password
+    volumes:
+      - coordinator-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 256
+
+secrets:
+  admin_password:
+    file: ../secrets/admin_password
+
+volumes:
+  coordinator-data:

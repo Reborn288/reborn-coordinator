@@ -1,0 +1,110 @@
+# Linux-only coordinator release (x86_64 and aarch64).
+#
+# - Manual runs (workflow_dispatch) build both binaries and the manifest as a
+#   workflow artifact without publishing anything.
+# - Tag pushes (v*) check that the tag matches the crate version and publish a
+#   GitHub Release with the binaries, SHA256SUMS and the signed latest.json
+#   that running coordinators poll for self-updates.
+#
+# Secrets (same values as the Reborn tool's releases):
+#   REBORN_UPDATE_PUBKEY  — Ed25519 public key compiled into the binary
+#   REBORN_SIGNING_KEY    — matching private key that signs latest.json
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Embedded into the binary at compile time.
+      - run: pnpm build:admin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REBORN_UPDATE_PUBKEY//[[:space:]]/}" ]; then unset REBORN_UPDATE_PUBKEY; fi
+          cargo build --release --locked -p reborn-coordinator
+          mkdir -p dist
+          cp target/release/reborn-coordinator "dist/reborn-coordinator-${{ matrix.arch }}-linux"
+          file "dist/reborn-coordinator-${{ matrix.arch }}-linux"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coordinator-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Manifest & release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Version
+        id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="reborn-coordinator"))')
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match crate version ${version}" >&2; exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Signed latest.json
+        shell: bash
+        env:
+          REBORN_SIGNING_KEY: ${{ secrets.REBORN_SIGNING_KEY }}
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          # Binaries that enforce signatures must never get an unsigned manifest.
+          if [ -n "${REBORN_UPDATE_PUBKEY//[[:space:]]/}" ]; then export REBORN_REQUIRE_SIGNATURE=1; fi
+          v=${{ steps.v.outputs.version }}
+          cargo run --release --locked -p reborn-coordinator-release -- "$v" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v$v" dist/latest.json \
+            linux-x86_64-coordinator=dist/reborn-coordinator-x86_64-linux \
+            linux-aarch64-coordinator=dist/reborn-coordinator-aarch64-linux
+          (cd dist && sha256sum reborn-coordinator-* latest.json > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --title "${GITHUB_REF_NAME}" --generate-notes --verify-tag
