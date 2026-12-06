@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-coordinator"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "axum",
  "data-encoding",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-coordinator-release"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "data-encoding",
  "reborn-updater",
@@ -1764,8 +1764,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-core"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -1779,8 +1779,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-indexers"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "futures",
  "quick-xml",
@@ -1798,8 +1798,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-media"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "regex",
  "serde",
@@ -1807,8 +1807,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-nntp"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "futures",
  "jiff",
@@ -1825,8 +1825,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-nzb"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "quick-xml",
  "serde",
@@ -1835,8 +1835,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-obfuscate"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -1848,8 +1848,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-par2"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1858,8 +1858,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-protocol"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "data-encoding",
  "serde",
@@ -1869,8 +1869,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-provider-alldebrid"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "async-trait",
  "reborn-core",
@@ -1886,8 +1886,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-providers"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1903,8 +1903,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-testkit"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "axum",
  "bytes",
@@ -1924,8 +1924,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-transfer"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1951,8 +1951,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-updater"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "data-encoding",
  "flate2",
@@ -1976,8 +1976,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-worker"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2009,8 +2009,8 @@ dependencies = [
 
 [[package]]
 name = "reborn-yenc"
-version = "0.1.19"
-source = "git+https://github.com/Reborn288/reborn?tag=v0.1.19#5266ae5f6d35e6906394047d5e02051322969a2c"
+version = "0.1.20"
+source = "git+https://github.com/Reborn288/reborn?tag=v0.1.20#634406c7a1eed32ab0dcc58552b2cde27d2c98db"
 dependencies = [
  "crc32fast",
  "thiserror",

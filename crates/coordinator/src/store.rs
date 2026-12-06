@@ -19,7 +19,7 @@ use sha2::Digest;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const MIGRATIONS: &[&str] = &[
+pub const MIGRATIONS: &[&str] = &[
     r#"
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE jobs (
@@ -408,6 +408,23 @@ CREATE TABLE nzb_grabs (
 ) WITHOUT ROWID;
 CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
 "#,
+    // A failed job whose worker asked to wait (e.g. a hoster link confirmed
+    // down) is not handed out again until this Unix timestamp. 0 = no delay.
+    r#"
+ALTER TABLE jobs ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0;
+"#,
+    // Which hoster accounts (anonymous fingerprints) reported a job's link
+    // down: it is re-checked by other accounts before being given up.
+    r#"
+ALTER TABLE workers ADD COLUMN source_account TEXT;
+CREATE TABLE job_unavailable_reports (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    account TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    reported_at INTEGER NOT NULL,
+    PRIMARY KEY (job_id, account, worker_id)
+);
+"#,
 ];
 
 mod catalog_titles;
@@ -447,6 +464,33 @@ pub const ONLINE_LIMIT: usize = 100;
 pub const RECENT_LIMIT: usize = 8;
 /// Longest job title kept (characters).
 const MAX_TITLE_CHARS: usize = 200;
+/// Upper bound for a worker-supplied `retry_after_secs` (an untrusted value):
+/// a longer requested delay is clamped to one week.
+pub const MAX_RETRY_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
+/// A link reported down (e.g. AllDebrid `LINK_DOWN`) by this many different
+/// hoster accounts is given up as unavailable.
+pub const UNAVAILABLE_CONFIRMATIONS: i64 = 3;
+/// After the second account confirms a link down, the last check waits at
+/// least this long.
+pub const UNAVAILABLE_LAST_CHECK_SECS: u64 = 24 * 60 * 60;
+/// An account that reported a link down is not handed that link again for
+/// this long (other accounts check it first). Past it the same account may
+/// re-check, so a network with a single account never gets stuck; the
+/// job's normal attempt budget still ends it.
+pub const UNAVAILABLE_SAME_ACCOUNT_SECS: i64 = 48 * 60 * 60;
+/// Error recorded on a link given up as unavailable.
+pub const LINK_UNAVAILABLE_ERROR: &str = "link unavailable: reported down by 3 different accounts";
+
+/// The account a worker checks hoster links with: its anonymous fingerprint
+/// when it sent a well-formed one, else one pseudo-account per worker.
+fn account_key(source_account: Option<&str>, worker_id: &str) -> String {
+    match source_account {
+        Some(a) if (8..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("ad:{}", a.to_ascii_lowercase())
+        }
+        _ => format!("worker:{worker_id}"),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -589,6 +633,9 @@ pub struct JobRow {
     /// Content already uploaded or being uploaded by another job: this job
     /// waits until the new content is done.
     pub repeated: bool,
+    /// Unix seconds before which a delayed retry is not handed out
+    /// (0 = no delay; e.g. a hoster link the worker confirmed down).
+    pub not_before: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -840,6 +887,7 @@ fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         quality: r.get(20)?,
         audio: r.get(21)?,
         repeated: r.get(22)?,
+        not_before: r.get(23)?,
     })
 }
 
@@ -848,7 +896,7 @@ static JOB_COLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
         worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at,
-        kind, tmdb_id, season, episode, quality, audio, {REPEATED}"
+        kind, tmdb_id, season, episode, quality, audio, {REPEATED}, not_before"
     )
 });
 
@@ -1756,13 +1804,18 @@ impl Store {
 
     fn retry_tx(c: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
         let n = c.execute(
-            "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?2
+            "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL,
+                not_before = 0, updated_at = ?2
              WHERE id = ?1 AND state IN ('failed','cancelled')",
             params![id, now],
         )?;
         if n == 0 {
             Err(StoreError::NotFound)
         } else {
+            c.execute(
+                "DELETE FROM job_unavailable_reports WHERE job_id = ?1",
+                [id],
+            )?;
             Ok(())
         }
     }
@@ -1804,12 +1857,18 @@ impl Store {
                         OR id IN (SELECT job_id FROM assignments WHERE state = 'active')",
                     [],
                 )?;
-                tx.execute("DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(
+                    "DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
                 tx.execute(
                     "UPDATE catalog_files SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
                     [],
                 )?;
-                tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(
+                    "UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
                 tx.execute(&format!("DELETE FROM jobs WHERE {IN_BULK}"), [])?
             }
             BulkAction::Cancel => {
@@ -1826,13 +1885,24 @@ impl Store {
                     [now],
                 )?
             }
-            BulkAction::Retry => tx.execute(
-                &format!(
-                    "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?1
-                     WHERE {IN_BULK} AND state IN ('failed','cancelled')"
-                ),
-                [now],
-            )?,
+            BulkAction::Retry => {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM job_unavailable_reports
+                         WHERE job_id IN (SELECT id FROM jobs
+                                          WHERE {IN_BULK} AND state IN ('failed','cancelled'))"
+                    ),
+                    [],
+                )?;
+                tx.execute(
+                    &format!(
+                        "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL,
+                            not_before = 0, updated_at = ?1
+                         WHERE {IN_BULK} AND state IN ('failed','cancelled')"
+                    ),
+                    [now],
+                )?
+            }
             BulkAction::Priority(p) => tx.execute(
                 &format!("UPDATE jobs SET priority = ?1, updated_at = ?2 WHERE {IN_BULK}"),
                 params![p.clamp(-1000, 1000), now],
@@ -2069,6 +2139,7 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
+        now: i64,
     ) -> Result<Option<(String, String, i64)>, StoreError> {
         let compatible_source = match (supports_nzb_source, supports_hoster_source) {
             (true, true) => "",
@@ -2076,6 +2147,15 @@ impl Store {
             (true, false) => "AND normalized_link LIKE 'https://nzbindex.com/download/%'",
             (false, false) => return Ok(None),
         };
+        let source_account: Option<String> = tx
+            .query_row(
+                "SELECT source_account FROM workers WHERE id = ?1",
+                [worker_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let account = account_key(source_account.as_deref(), worker_id);
         for only_new in [true, false] {
             let new_filter = if only_new {
                 format!("AND NOT {REPEATED}")
@@ -2091,13 +2171,27 @@ impl Store {
                        AND (?2 OR replica_generation = 0 OR NOT EXISTS (
                            SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
                        ))
+                       AND not_before <= ?4
+                       AND NOT EXISTS (
+                           SELECT 1 FROM job_unavailable_reports r
+                           WHERE r.job_id = jobs.id AND r.account = ?5 AND r.reported_at > ?6
+                       )
                        {new_filter} {compatible_source}
                      ORDER BY priority DESC, created_at ASC LIMIT 1"
                 );
                 let row: Option<(i64, i64, String, String, i64)> = tx
-                    .query_row(&sql, params![state, fresh_checkpoint, worker_id], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })
+                    .query_row(
+                        &sql,
+                        params![
+                            state,
+                            fresh_checkpoint,
+                            worker_id,
+                            now,
+                            account,
+                            now - UNAVAILABLE_SAME_ACCOUNT_SECS
+                        ],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
                     .optional()?;
                 // A link that failed waits until every pending one was tried:
                 // pending first, then retrying (each by priority and age).
@@ -2151,6 +2245,7 @@ impl Store {
             supports_nzb_source,
             supports_hoster_source,
             true,
+            false,
         )
     }
 
@@ -2163,6 +2258,7 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
+        prefetch: bool,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
         match self.claim_for_worker(
             worker_id,
@@ -2170,14 +2266,36 @@ impl Store {
             supports_nzb_source,
             supports_hoster_source,
             fresh_checkpoint,
+            prefetch,
         )? {
             ClaimOutcome::Assigned(a) => Ok(Some(a)),
             ClaimOutcome::Empty | ClaimOutcome::Outdated { .. } => Ok(None),
         }
     }
 
+    /// Remembers the anonymous hoster-account fingerprint a worker claims
+    /// with, so links it reported down go to other accounts first.
+    pub fn set_worker_source_account(
+        &self,
+        worker_id: &str,
+        source_account: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE workers SET source_account = ?2 WHERE id = ?1",
+            params![
+                worker_id,
+                source_account.map(|a| a.chars().take(64).collect::<String>())
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Claims a job if the queue is active and the worker meets
-    /// `min_worker_version` (when configured).
+    /// `min_worker_version` (when configured). With `prefetch` a worker
+    /// holding exactly one active assignment may receive a second one to
+    /// prepare (resolve its link) while it finishes the first — never more
+    /// than two.
     pub fn claim_for_worker(
         &self,
         worker_id: &str,
@@ -2185,6 +2303,7 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
+        prefetch: bool,
     ) -> Result<ClaimOutcome, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2234,14 +2353,87 @@ impl Store {
             tx.commit()?;
             return Ok(ClaimOutcome::Empty);
         }
-        // One active job per worker.
+        // One active job per worker; with `prefetch` the worker may hold a
+        // second assignment to prepare while it finishes the first — never
+        // more than two.
         let busy: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assignments WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2",
             params![worker_id, now],
             |r| r.get(0),
         )?;
-        if busy > 0 {
+        if prefetch && busy >= 2 {
+            // A prefetch claim never grants a third active assignment.
             return Ok(ClaimOutcome::Empty);
+        }
+        if busy > 0 && !prefetch {
+            // A restart (or crash before lease expiry) must resume, not
+            // requeue: re-issue the worker's oldest active assignment with a
+            // fresh lease token (fencing the old one) and an extended lease.
+            // `attempts` stays unchanged — this is a resume, not a retry.
+            let a = tx
+                .query_row(
+                    "SELECT a.id, a.job_id, a.attempt, j.link, j.replica_generation, a.assigned_at
+                     FROM assignments a JOIN jobs j ON j.id = a.job_id
+                     WHERE a.worker_id = ?1 AND a.state = 'active' AND a.expires_at > ?2
+                     ORDER BY a.assigned_at ASC, a.id ASC LIMIT 1",
+                    params![worker_id, now],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((
+                assignment_id,
+                job_id,
+                attempt,
+                link,
+                replica_generation,
+                _first_assigned,
+            )) = a
+            {
+                let lease_token = format!("lse_{}", random_token());
+                let expires = now + self.settings.lease_secs;
+                tx.execute(
+                    "UPDATE assignments SET lease_token_hash = ?2, expires_at = ?3 WHERE id = ?1",
+                    params![assignment_id, hash_token(&lease_token), expires],
+                )?;
+                tx.execute(
+                    "UPDATE workers SET status = 'transferring', status_detail = NULL WHERE id = ?1",
+                    [worker_id],
+                )?;
+                Self::event(
+                    &tx,
+                    now,
+                    Some(&job_id),
+                    Some(worker_id),
+                    "resumed",
+                    Some(&format!("attempt {attempt}")),
+                );
+                tx.commit()?;
+                return Ok(ClaimOutcome::Assigned(ClaimedAssignment {
+                    assignment: reborn_protocol::Assignment {
+                        job_id,
+                        assignment_id,
+                        lease_token,
+                        attempt: attempt as u32,
+                        link,
+                        // The worker derives the lease length from
+                        // `lease_expires_at - assigned_at`: report when this
+                        // lease was granted, not when the job first started.
+                        assigned_at: now,
+                        lease_expires_at: expires,
+                        heartbeat_interval_secs: self.settings.heartbeat_secs,
+                        replica_generation: replica_generation as u32,
+                    },
+                }));
+            }
         }
         let job = Self::next_job(
             &tx,
@@ -2249,6 +2441,7 @@ impl Store {
             supports_nzb_source,
             supports_hoster_source,
             fresh_checkpoint,
+            now,
         )?;
         let Some((job_id, link, attempts)) = job else {
             tx.commit()?;
@@ -2928,6 +3121,25 @@ impl Store {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        if req.release {
+            // A prepared job handed back before it started (worker stopping,
+            // pausing or updating): requeue it and give back the attempt the
+            // claim spent, so shutdowns never exhaust a job's budget.
+            tx.execute(
+                "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+                params![req.assignment_id, now],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET attempts = MAX(attempts - 1, 0),
+                    state = CASE WHEN attempts - 1 <= 0 THEN 'pending' ELSE 'retrying' END,
+                    worker_id = NULL, updated_at = ?2
+                 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![job, now],
+            )?;
+            Self::event(&tx, now, Some(&job), Some(worker_id), "released", None);
+            tx.commit()?;
+            return Ok(());
+        }
         let err = reborn_core::redact(&req.error)
             .chars()
             .take(500)
@@ -2936,10 +3148,68 @@ impl Store {
             "UPDATE assignments SET state = 'failed', ended_at = ?2 WHERE id = ?1",
             params![req.assignment_id, now],
         )?;
+        // A worker-reported delay marks a hoster link reported down. Each
+        // report is recorded per account (anonymous fingerprint): the link is
+        // re-checked later by a different account, and given up once
+        // `UNAVAILABLE_CONFIRMATIONS` different accounts agree.
+        let mut delay = req.retry_after_secs.map(|s| s.min(MAX_RETRY_AFTER_SECS));
+        let mut confirmed_down = false;
+        if let Some(base) = delay
+            && req.retryable
+        {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT source_account FROM workers WHERE id = ?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let account = account_key(
+                req.source_account.as_deref().or(stored.as_deref()),
+                worker_id,
+            );
+            tx.execute(
+                "INSERT INTO job_unavailable_reports (job_id, account, worker_id, reported_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (job_id, account, worker_id) DO UPDATE
+                 SET reported_at = excluded.reported_at",
+                params![job, account, worker_id, now],
+            )?;
+            let (accounts, workers): (i64, i64) = tx.query_row(
+                "SELECT COUNT(DISTINCT account), COUNT(DISTINCT worker_id)
+                 FROM job_unavailable_reports WHERE job_id = ?1",
+                [&job],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            // The fingerprint is the worker's word: a single enrolled worker
+            // (e.g. after rotating its key) never gives a link up alone.
+            confirmed_down = accounts >= UNAVAILABLE_CONFIRMATIONS && workers >= 2;
+            if accounts >= 2 {
+                // `base` is already clamped to MAX_RETRY_AFTER_SECS, which
+                // exceeds the last-check delay.
+                delay = Some(base.max(UNAVAILABLE_LAST_CHECK_SECS));
+            }
+        }
+        let err = if confirmed_down {
+            format!("{LINK_UNAVAILABLE_ERROR} (last: {err})")
+                .chars()
+                .take(500)
+                .collect()
+        } else {
+            err
+        };
+        let not_before = delay.map_or(0, |s| now + s as i64);
         tx.execute(
-            "UPDATE jobs SET state = CASE WHEN ?2 AND attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
-                last_error = ?3, worker_id = NULL, updated_at = ?4 WHERE id = ?1",
-            params![job, req.retryable, err, now],
+            "UPDATE jobs SET state = CASE
+                    WHEN NOT ?2 OR attempts >= max_attempts OR ?5 THEN 'failed'
+                    ELSE 'retrying' END,
+                last_error = ?3, worker_id = NULL, updated_at = ?4,
+                not_before = CASE
+                    WHEN ?2 AND attempts < max_attempts AND NOT ?5 THEN ?6
+                    ELSE 0 END
+             WHERE id = ?1",
+            params![job, req.retryable, err, now, confirmed_down, not_before],
         )?;
         tx.execute(
             "UPDATE workers SET jobs_failed = jobs_failed + 1 WHERE id = ?1",
@@ -3514,10 +3784,15 @@ mod claim_capability_tests {
 
         store.set_queue_paused(false).unwrap();
         store.import_links("https://example.com/a", 0, 120).unwrap();
-        assert!(store.claim(&worker, 130).unwrap().is_some());
+        let first = store.claim(&worker, 130).unwrap().unwrap().assignment;
         assert_eq!(status(&store).0, "transferring");
-        // A claim while a job is still leased must not hide "transferring".
-        assert!(store.claim(&worker, 140).unwrap().is_none());
+        // A claim while the job is still leased no longer returns Empty: the
+        // worker is resuming after a restart, so the same assignment is
+        // re-issued with a rotated lease token and "transferring" is kept.
+        let resumed = store.claim(&worker, 140).unwrap().unwrap().assignment;
+        assert_eq!(resumed.job_id, first.job_id);
+        assert_eq!(resumed.assignment_id, first.assignment_id);
+        assert_ne!(resumed.lease_token, first.lease_token);
         assert_eq!(status(&store).0, "transferring");
     }
 

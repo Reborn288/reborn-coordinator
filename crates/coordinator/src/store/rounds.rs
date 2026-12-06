@@ -29,13 +29,20 @@ impl Store {
             return Ok(0);
         }
         // `attempts >= max_attempts`: it kept failing for transient reasons
-        // (a permanent error fails the job before spending its attempts).
+        // (a permanent error fails the job before spending its attempts). A
+        // link several accounts confirmed down is not reopened.
         let n = tx.execute(
             "UPDATE jobs SET state = 'retrying', attempts = max_attempts - 1, rounds = rounds + 1,
                 updated_at = ?1
              WHERE state = 'failed' AND attempts >= max_attempts AND rounds < ?2
-               AND updated_at <= ?3 AND last_error IS NOT 'removed from catalog'",
-            params![now, MAX_ROUNDS, now - ROUND_COOLDOWN_SECS],
+               AND updated_at <= ?3 AND last_error IS NOT 'removed from catalog'
+               AND (last_error IS NULL OR substr(last_error, 1, length(?4)) <> ?4)",
+            params![
+                now,
+                MAX_ROUNDS,
+                now - ROUND_COOLDOWN_SECS,
+                super::LINK_UNAVAILABLE_ERROR
+            ],
         )?;
         if n > 0 {
             Self::event(
@@ -87,6 +94,9 @@ mod tests {
                 lease_token: a.lease_token,
                 error: "hoster down".into(),
                 retryable: true,
+                retry_after_secs: None,
+                source_account: None,
+                release: false,
             },
             now,
         )

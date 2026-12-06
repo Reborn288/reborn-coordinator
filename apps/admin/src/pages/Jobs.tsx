@@ -153,6 +153,11 @@ function JobRow({ j, checked, onToggle, act }: { j: Job; checked: boolean; onTog
               {t("jobs.repeated")}
             </Chip>
           )}
+          {j.state === "retrying" && j.not_before > Date.now() / 1000 && (
+            <Chip tone="warn" title={t("jobs.delayedHint")}>
+              {t("jobs.delayed", { when: ago(j.not_before, i18n.language) })}
+            </Chip>
+          )}
           <MetaChips m={j} />
         </div>
         {active && j.bytes_total > 0 && (

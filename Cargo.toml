@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/coordinator", "crates/release"]
 
 [workspace.package]
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -11,18 +11,18 @@ publish = false
 [workspace.dependencies]
 # Shared with the Reborn tool (worker, CLI, desktop). Pinned to one of its
 # release tags: bump the tag in every line at once (see README).
-reborn-core = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-media = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-yenc = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-nzb = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-nntp = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-providers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-provider-alldebrid = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-protocol = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-indexers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-updater = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-testkit = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
-reborn-worker = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.19" }
+reborn-core = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-media = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-yenc = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-nzb = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-nntp = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-providers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-provider-alldebrid = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-protocol = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-indexers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-updater = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-testkit = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
+reborn-worker = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.20" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }

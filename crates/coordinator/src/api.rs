@@ -417,7 +417,17 @@ async fn claim(
     let (nzb, hoster) = (r.supports_nzb_source, r.supports_hoster_source);
     let outcome = st
         .store
-        .run(move |s| s.claim_for_worker(&id, n, nzb, hoster, r.supports_replica_generation))
+        .run(move |s| {
+            s.set_worker_source_account(&id, r.source_account.as_deref())?;
+            s.claim_for_worker(
+                &id,
+                n,
+                nzb,
+                hoster,
+                r.supports_replica_generation,
+                r.prefetch,
+            )
+        })
         .await?;
     let resp = match outcome {
         crate::store::ClaimOutcome::Assigned(c) => proto::ClaimResponse {

@@ -210,6 +210,121 @@ fn lease_expiry_requeues_and_fences_old_worker() {
     );
 }
 
+// A worker whose assignment is still active (restart before lease expiry)
+// must reclaim (resume) that same assignment on its next claim instead of
+// getting Empty: the job keeps its attempts counter and fenced old token.
+#[test]
+fn claim_resumes_the_workers_active_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    s.import_links("https://hoster.example/r\nhttps://hoster.example/s", 0, T0)
+        .unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w2, _) = worker(&s, "w2");
+    let a1 = s.claim(&w1, T0).unwrap().unwrap().assignment;
+
+    // Restart: w1 claims again while its lease is still active.
+    let resumed = s.claim(&w1, T0 + 10).unwrap().unwrap().assignment;
+    assert_eq!(resumed.job_id, a1.job_id, "same job re-issued");
+    assert_eq!(
+        resumed.assignment_id, a1.assignment_id,
+        "same assignment re-issued"
+    );
+    assert_eq!(
+        resumed.attempt, a1.attempt,
+        "resume keeps attempts unchanged"
+    );
+    assert_ne!(resumed.lease_token, a1.lease_token, "lease token rotated");
+    assert!(resumed.lease_expires_at > a1.lease_expires_at);
+    // the worker sizes its lease from these two: one lease, not the job's age
+    assert_eq!(
+        resumed.lease_expires_at - resumed.assigned_at,
+        settings().lease_secs
+    );
+
+    // Fencing: the old token is rejected everywhere.
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a1.assignment_id,
+            &a1.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 11
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    let nzb_dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        s.complete(
+            &w1,
+            &complete_req(&a1, &"a".repeat(64)),
+            nzb_dir.path(),
+            T0 + 11
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    assert!(matches!(
+        s.fail(
+            &w1,
+            &FailRequest {
+                assignment_id: a1.assignment_id.clone(),
+                lease_token: a1.lease_token,
+                error: "stale".into(),
+                retryable: true,
+                retry_after_secs: None,
+                source_account: None,
+                release: false,
+            },
+            T0 + 11
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+
+    // Another worker cannot touch the held job; it may only take the other
+    // pending link (checked right after).
+    let other = s.claim(&w2, T0 + 12).unwrap().map(|c| c.assignment);
+    assert_ne!(
+        other.as_ref().map(|a| a.job_id.as_str()),
+        Some(a1.job_id.as_str()),
+        "job resumed by w1"
+    );
+
+    // Attempts unchanged on the job row, and a "resumed" event was recorded.
+    assert_eq!(s.job(&resumed.job_id).unwrap().attempts, 1);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let resumed_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'resumed'",
+            [&resumed.job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resumed_events, 1);
+
+    // A worker without active assignments still gets a fresh job (the claim
+    // above): exactly the other pending link, never w1's resumed job.
+    let b = other.expect("w2 has no active assignment, so it gets the pending job");
+    assert_ne!(b.job_id, a1.job_id);
+
+    // An expired assignment is not re-issued: w1's lease lapses, so its next
+    // claim must take the normal path — a fresh assignment with a new id and
+    // a bumped attempt, never a resume of the expired one.
+    assert_eq!(s.reap_expired(T0 + 111).unwrap(), 1);
+    assert_eq!(s.job(&a1.job_id).unwrap().state, "retrying");
+    let fresh = s.claim(&w1, T0 + 112).unwrap().unwrap().assignment;
+    assert_ne!(
+        fresh.assignment_id, a1.assignment_id,
+        "expired assignment requeued as a fresh assignment"
+    );
+    assert_eq!(
+        fresh.job_id, a1.job_id,
+        "the requeued job is claimable again"
+    );
+    assert_eq!(fresh.attempt, 2, "a requeue after expiry is a new attempt");
+}
+
 #[test]
 fn attempts_are_bounded_and_failures_recorded() {
     let s = Store::open_in_memory(settings()).unwrap();
@@ -224,6 +339,9 @@ fn attempts_are_bounded_and_failures_recorded() {
                 lease_token: a.lease_token,
                 error: "boom apikey=SECRET".into(),
                 retryable: true,
+                retry_after_secs: None,
+                source_account: None,
+                release: false,
             },
             T0 + i,
         )
@@ -1017,4 +1135,501 @@ fn catalog_pages_by_title_and_films_are_not_buried_by_episodes() {
     };
     let (rows, total) = s.catalog_titles(&verified, 10, 0).unwrap();
     assert!(rows.is_empty() && total == 0);
+}
+
+fn fail_down(s: &Store, w: &str, a: reborn_protocol::Assignment, account: Option<&str>, now: i64) {
+    s.fail(
+        w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "LINK_DOWN".into(),
+            retryable: true,
+            retry_after_secs: Some(6 * 60 * 60),
+            source_account: account.map(str::to_owned),
+            release: false,
+        },
+        now,
+    )
+    .unwrap();
+}
+
+const ACC1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ACC2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const ACC3: &str = "cccccccccccccccccccccccccccccccc";
+const H: i64 = 60 * 60;
+
+#[test]
+fn unavailable_link_retry_is_delayed_and_bounded() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/dead\nhttps://hoster.example/live",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w1b, _) = worker(&s, "w1b");
+    let (w2, _) = worker(&s, "w2");
+    let (w3, _) = worker(&s, "w3");
+    s.set_worker_source_account(&w1, Some(ACC1)).unwrap();
+    s.set_worker_source_account(&w1b, Some(ACC1)).unwrap();
+    s.set_worker_source_account(&w2, Some(ACC2)).unwrap();
+    s.set_worker_source_account(&w3, Some(ACC3)).unwrap();
+
+    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    assert!(a.link.ends_with("/dead"), "pending jobs go first");
+    let dead = a.job_id.clone();
+    fail_down(&s, &w1, a, Some(ACC1), T0 + 1);
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(j.not_before, T0 + 1 + 6 * H);
+
+    // the live job is served while the dead one waits
+    let b = s.claim(&w2, T0 + 2).unwrap().unwrap().assignment;
+    assert!(b.link.ends_with("/live"));
+    s.fail(
+        &w2,
+        &FailRequest {
+            assignment_id: b.assignment_id,
+            lease_token: b.lease_token,
+            error: "done with it".into(),
+            retryable: false,
+            retry_after_secs: None,
+            source_account: None,
+            release: false,
+        },
+        T0 + 3,
+    )
+    .unwrap();
+    assert!(
+        s.claim(&w3, T0 + 4).unwrap().is_none(),
+        "not before not_before"
+    );
+
+    // after the delay, the same account (another worker) does not get it…
+    let t = T0 + 1 + 6 * H + 1;
+    assert!(s.claim(&w1b, t).unwrap().is_none(), "same account waits");
+    // …a different account re-checks it, and confirms it down
+    let c = s.claim(&w2, t).unwrap().unwrap().assignment;
+    assert_eq!(c.job_id, dead);
+    fail_down(&s, &w2, c, Some(ACC2), t + 1);
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "retrying", "two accounts are not enough");
+    assert_eq!(j.not_before, t + 1 + UNAVAILABLE_LAST_CHECK_SECS as i64);
+
+    // a third account takes the last check, much later
+    let t = t + 1 + UNAVAILABLE_LAST_CHECK_SECS as i64 + 1;
+    let d = s.claim(&w3, t).unwrap().unwrap().assignment;
+    assert_eq!(d.job_id, dead);
+    fail_down(&s, &w3, d, Some(ACC3), t + 1);
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "failed", "three accounts agree: unavailable");
+    assert!(
+        j.last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(LINK_UNAVAILABLE_ERROR)),
+        "{j:?}"
+    );
+    assert_eq!(j.not_before, 0);
+
+    // the admin retry clears the delay and the reports
+    s.retry_job(&dead, t + 2).unwrap();
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "pending");
+    assert_eq!(j.not_before, 0);
+    assert!(s.claim(&w1, t + 3).unwrap().is_some(), "reports cleared");
+}
+
+#[test]
+fn single_account_rechecks_after_the_exclusion_window() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    s.set_worker_source_account(&w, Some(ACC1)).unwrap();
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    fail_down(&s, &w, a, Some(ACC1), T0);
+    // the only account in the network may not re-check before 48 h…
+    assert!(s.claim(&w, T0 + 6 * H + 1).unwrap().is_none());
+    assert!(
+        s.claim(&w, T0 + UNAVAILABLE_SAME_ACCOUNT_SECS - 1)
+            .unwrap()
+            .is_none()
+    );
+    // …but then it does, so the job never gets stuck
+    let b = s
+        .claim(&w, T0 + UNAVAILABLE_SAME_ACCOUNT_SECS)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    fail_down(
+        &s,
+        &w,
+        b,
+        Some(ACC1),
+        T0 + UNAVAILABLE_SAME_ACCOUNT_SECS + 2,
+    );
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "retrying", "one account counts once");
+    assert_eq!(j.attempts, 2);
+}
+
+#[test]
+fn workers_without_fingerprint_count_as_their_own_account() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let (old1, _) = worker(&s, "old1");
+    let (old2, _) = worker(&s, "old2");
+    let a = s.claim(&old1, T0).unwrap().unwrap().assignment;
+    fail_down(&s, &old1, a, None, T0);
+    let t = T0 + 6 * H + 1;
+    assert!(s.claim(&old1, t).unwrap().is_none(), "same worker waits");
+    let b = s.claim(&old2, t).unwrap().unwrap().assignment;
+    fail_down(&s, &old2, b, None, t);
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(j.not_before, t + UNAVAILABLE_LAST_CHECK_SECS as i64);
+    // a malformed fingerprint is not trusted as an account either
+    s.set_worker_source_account(&old1, Some("not-hex!"))
+        .unwrap();
+    assert!(
+        s.claim(&old1, t + UNAVAILABLE_LAST_CHECK_SECS as i64 + 1)
+            .unwrap()
+            .is_none(),
+        "falls back to the per-worker account, which already reported"
+    );
+}
+
+fn a_job(s: &Store) -> String {
+    s.list_jobs(None, None, 10, 0).unwrap()[0].id.clone()
+}
+
+#[test]
+fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/a", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    // untrusted value: clamped to MAX_RETRY_AFTER_SECS
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "link down".into(),
+            retryable: true,
+            retry_after_secs: Some(365 * 24 * 60 * 60),
+            source_account: None,
+            release: false,
+        },
+        T0 + 1,
+    )
+    .unwrap();
+    let j = s.job(&a.job_id).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(
+        j.not_before,
+        T0 + 1 + MAX_RETRY_AFTER_SECS as i64,
+        "delay clamped to one week"
+    );
+    // clamped delay respected: not claimable, but the state still shows
+    assert!(s.claim(&w, T0 + 2).unwrap().is_none(), "week-long delay");
+    // no field at all: exactly the old behaviour (retrying, claimable at once)
+    let b = s
+        .claim(&w, T0 + 1 + MAX_RETRY_AFTER_SECS as i64 + 1)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    assert_eq!(b.job_id, a.job_id);
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: b.assignment_id,
+            lease_token: b.lease_token,
+            error: "boom".into(),
+            retryable: true,
+            retry_after_secs: None,
+            source_account: None,
+            release: false,
+        },
+        T0 + 2 + MAX_RETRY_AFTER_SECS as i64,
+    )
+    .unwrap();
+    let j = s.job(&b.job_id).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(j.not_before, 0, "no delay without the field");
+    // a plain retryable failure keeps the old budget: still claimable
+    assert!(
+        s.claim(&w, T0 + 3 + MAX_RETRY_AFTER_SECS as i64)
+            .unwrap()
+            .is_some()
+    );
+    // a non-retryable failure is still final, delay or not
+    let c = s
+        .claim(&w, T0 + 4 + MAX_RETRY_AFTER_SECS as i64)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: c.assignment_id,
+            lease_token: c.lease_token,
+            error: "gone".into(),
+            retryable: false,
+            retry_after_secs: Some(6 * 60 * 60),
+            source_account: None,
+            release: false,
+        },
+        T0 + 5 + MAX_RETRY_AFTER_SECS as i64,
+    )
+    .unwrap();
+    let j = s.job(&c.job_id).unwrap();
+    assert_eq!(j.state, "failed");
+    assert_eq!(j.not_before, 0, "no delay on a final failure");
+    assert!(
+        s.claim(&w, T0 + 6 + MAX_RETRY_AFTER_SECS as i64)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn migration_adds_not_before_to_an_existing_database() {
+    use rusqlite_migration::{M, Migrations};
+    // Build a database at the previous schema version, then open it with the
+    // current migrations: the `not_before` column must be added and usable.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    {
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let prev = reborn_coordinator::store::MIGRATIONS;
+        // before `not_before` and the per-account down reports
+        let prev = &prev[..prev.len() - 2];
+        Migrations::new(prev.iter().map(|m| M::up(m)).collect())
+            .to_latest(&mut conn)
+            .unwrap();
+        // simulate data written by the previous version
+        conn.execute(
+            "INSERT INTO jobs (id, link, normalized_link, priority, state, attempts, max_attempts,
+                created_at, updated_at) VALUES ('j1', 'l', 'l', 0, 'failed', 9, 5, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    // reopening applies the new migration on top
+    let s = Store::open(&db, settings()).unwrap();
+    let j = s.job("j1").unwrap();
+    assert_eq!(j.not_before, 0, "existing rows default to no delay");
+    // the column participates in the normal flow
+    let (w, _) = worker(&s, "w");
+    assert!(s.claim(&w, 2).unwrap().is_none(), "failed job");
+    s.retry_job("j1", 3).unwrap();
+    let a = s.claim(&w, 4).unwrap().unwrap().assignment;
+    assert_eq!(a.job_id, "j1");
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "down".into(),
+            retryable: true,
+            retry_after_secs: Some(60),
+            source_account: None,
+            release: false,
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(s.job("j1").unwrap().not_before, 65);
+    assert!(s.claim(&w, 6).unwrap().is_none(), "delay applies");
+    // another account re-checks it after the delay
+    let (w2, _) = worker(&s, "w2");
+    assert!(
+        s.claim(&w2, 66).unwrap().is_some(),
+        "claimable after the delay"
+    );
+}
+
+#[test]
+fn prefetch_grants_second_only_with_exactly_one_active() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/a\nhttps://hoster.example/b\n",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w");
+    // No assignment yet: a prefetch claim behaves like a normal one.
+    let first = s
+        .claim_for_worker(&w, T0, false, true, false, true)
+        .unwrap();
+    let a1 = first.assignment().expect("first job assigned");
+    // Exactly one active: prefetch may take a second.
+    let second = s
+        .claim_for_worker(&w, T0, false, true, false, true)
+        .unwrap();
+    let a2 = second
+        .assignment()
+        .expect("second job assigned for prefetch");
+    assert_ne!(a1.assignment_id, a2.assignment_id);
+    // Two active: no third, even with prefetch.
+    let third = s
+        .claim_for_worker(&w, T0, false, true, false, true)
+        .unwrap();
+    assert!(third.assignment().is_none(), "never more than two active");
+    // Without the prefetch flag, one active assignment already means busy.
+    let s2 = Store::open_in_memory(settings()).unwrap();
+    s2.import_links(
+        "https://hoster.example/a\nhttps://hoster.example/b\n",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w2, _) = worker(&s2, "w2");
+    let only = s2
+        .claim_for_worker(&w2, T0, false, true, false, false)
+        .unwrap()
+        .assignment()
+        .expect("first job assigned")
+        .clone();
+    // Without the flag a worker holding a job is resuming it (restart): it
+    // gets the same assignment back, never a second job.
+    let again = s2
+        .claim_for_worker(&w2, T0 + 1, false, true, false, false)
+        .unwrap()
+        .assignment()
+        .expect("active assignment re-issued")
+        .clone();
+    assert_eq!(again.assignment_id, only.assignment_id);
+    assert_eq!(again.job_id, only.job_id);
+}
+
+trait AssignmentOf {
+    fn assignment(&self) -> Option<&reborn_protocol::Assignment>;
+}
+
+impl AssignmentOf for ClaimOutcome {
+    fn assignment(&self) -> Option<&reborn_protocol::Assignment> {
+        match self {
+            ClaimOutcome::Assigned(c) => Some(&c.assignment),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn release_requeues_without_spending_an_attempt() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/a", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    // spend attempts down to the last one (max_attempts = 3)
+    for t in 0..2 {
+        let a = s.claim(&w, T0 + t).unwrap().unwrap().assignment;
+        s.fail(
+            &w,
+            &FailRequest {
+                assignment_id: a.assignment_id,
+                lease_token: a.lease_token,
+                error: "transient".into(),
+                retryable: true,
+                retry_after_secs: None,
+                source_account: None,
+                release: false,
+            },
+            T0 + t,
+        )
+        .unwrap();
+    }
+    let last = s.claim(&w, T0 + 5).unwrap().unwrap().assignment;
+    assert_eq!(last.attempt, 3);
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: last.assignment_id.clone(),
+            lease_token: last.lease_token.clone(),
+            error: "released".into(),
+            retryable: true,
+            retry_after_secs: None,
+            source_account: None,
+            release: true,
+        },
+        T0 + 6,
+    )
+    .unwrap();
+    let j = s.job(&last.job_id).unwrap();
+    assert_eq!(j.state, "retrying", "a release never fails the job");
+    assert_eq!(j.attempts, 2, "the attempt is given back");
+    let again = s.claim(&w, T0 + 7).unwrap().unwrap().assignment;
+    assert_eq!(again.job_id, last.job_id);
+    assert_eq!(again.attempt, 3);
+
+    // a job released on its first attempt is pending again
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/b", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "released".into(),
+            retryable: true,
+            retry_after_secs: None,
+            source_account: None,
+            release: true,
+        },
+        T0 + 1,
+    )
+    .unwrap();
+    let j = s.job(&a.job_id).unwrap();
+    assert_eq!((j.state.as_str(), j.attempts), ("pending", 0));
+}
+
+#[test]
+fn one_worker_rotating_fingerprints_never_gives_a_link_up() {
+    let s = Store::open_in_memory(QueueSettings {
+        max_attempts: 10,
+        ..settings()
+    })
+    .unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    let mut t = T0;
+    for acc in [ACC1, ACC2, ACC3] {
+        s.set_worker_source_account(&w, Some(acc)).unwrap();
+        let a = s.claim(&w, t).unwrap().unwrap().assignment;
+        fail_down(&s, &w, a, Some(acc), t);
+        t += MAX_RETRY_AFTER_SECS as i64 + 1;
+    }
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "retrying", "three accounts but one worker: {j:?}");
+}
+
+#[test]
+fn retry_rounds_skip_links_confirmed_unavailable() {
+    let s = Store::open_in_memory(QueueSettings {
+        max_attempts: 3,
+        ..settings()
+    })
+    .unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let mut t = T0;
+    for (name, acc) in [("w1", ACC1), ("w2", ACC2), ("w3", ACC3)] {
+        let (w, _) = worker(&s, name);
+        s.set_worker_source_account(&w, Some(acc)).unwrap();
+        let a = s.claim(&w, t).unwrap().unwrap().assignment;
+        fail_down(&s, &w, a, Some(acc), t);
+        t += MAX_RETRY_AFTER_SECS as i64 + 1;
+    }
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "failed");
+    assert_eq!(s.start_retry_round(t + 1_000_000).unwrap(), 0);
 }

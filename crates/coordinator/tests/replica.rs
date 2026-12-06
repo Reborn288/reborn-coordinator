@@ -567,7 +567,7 @@ async fn retries_only_missing_or_corrupt_segments_and_requeues_at_24_hours() {
     }
     assert!(
         store
-            .claim_with_replica(&worker, t + 86_400, false, true, false)
+            .claim_with_replica(&worker, t + 86_400, false, true, false, false)
             .unwrap()
             .is_none()
     );
