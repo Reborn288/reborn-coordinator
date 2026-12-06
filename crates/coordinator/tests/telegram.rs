@@ -321,3 +321,63 @@ async fn workers_see_only_aggregate_network_figures() {
     let o: Value = get(Some(&w)).await.unwrap().json().await.unwrap();
     assert_eq!(o["latest_worker_version"], "0.1.2");
 }
+
+#[tokio::test]
+async fn summary_chat_does_not_wait_behind_backups_to_another_chat() {
+    use reborn_coordinator::telegram::{TelegramClient, TelegramConfig};
+    reborn_core::tls::install_default_provider();
+    let fake = Arc::new(Fake::default());
+    let app = Router::new()
+        .route("/{*path}", post(fake_handler))
+        .with_state(Arc::clone(&fake));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    let client = Arc::new(
+        TelegramClient::new(TelegramEndpoint {
+            api_base: base,
+            policy: NetPolicy::LOCAL_TESTING,
+            retry_delays: vec![],
+        })
+        .unwrap(),
+    );
+    let cfg = |chat: &str| TelegramConfig {
+        bot_token: reborn_core::Secret::new(TOKEN),
+        chat_id: chat.into(),
+    };
+
+    // Three backups queue on the backup group: 3.1 s apart from each other.
+    let started = tokio::time::Instant::now();
+    let backups: Vec<_> = (0..3)
+        .map(|i| {
+            let (client, cfg) = (Arc::clone(&client), cfg("-1001111111111"));
+            tokio::spawn(async move { client.send_message(&cfg, &format!("nzb {i}")).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The summary goes to its own group right away.
+    let t = tokio::time::Instant::now();
+    client
+        .send_html(&cfg("-1002222222222"), None, "<b>resumen</b>")
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "summary waited {:?}",
+        t.elapsed()
+    );
+
+    // Backups to the same group are still spaced.
+    for b in backups {
+        b.await.unwrap().unwrap();
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fake.calls.lock().unwrap().len(), 4);
+}
