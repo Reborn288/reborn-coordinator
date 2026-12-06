@@ -1,0 +1,139 @@
+# Multi-arch (linux/amd64 + linux/arm64) Docker image of the coordinator with its admin panel (deploy/Dockerfile), published to
+# Docker Hub as `<DOCKERHUB_NAMESPACE>/reborn-coordinator`.
+#
+# Each architecture builds on its own native runner (no QEMU: Rust under
+# emulation is far too slow) and pushes by digest; a final job joins both
+# digests into one multi-arch tag.
+#
+# - Tag pushes (v1.2.3) publish `1.2.3`, `1.2` and `latest`.
+# - Manual runs (workflow_dispatch) build both architectures; they publish
+#   only with `push: true`, and then as `edge` plus `sha-<commit>`.
+#
+# Repository settings:
+#   vars.DOCKERHUB_NAMESPACE  — Docker Hub user or organisation
+#   secrets.DOCKERHUB_USERNAME, secrets.DOCKERHUB_TOKEN — access token with
+#                               Read & Write on that namespace
+name: Docker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Publish to Docker Hub (edge + sha tags)
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ${{ vars.DOCKERHUB_NAMESPACE }}/reborn-coordinator
+  PUSH: ${{ github.event_name == 'push' || inputs.push }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux/amd64, arch: amd64 }
+          - { os: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check settings
+        if: env.PUSH == 'true'
+        shell: bash
+        env:
+          NS: ${{ vars.DOCKERHUB_NAMESPACE }}
+          USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=()
+          [ -n "$NS" ] || missing+=("vars.DOCKERHUB_NAMESPACE")
+          [ -n "$USER" ] || missing+=("secrets.DOCKERHUB_USERNAME")
+          [ -n "$TOKEN" ] || missing+=("secrets.DOCKERHUB_TOKEN")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing repository settings: ${missing[*]}"; exit 1
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.PUSH == 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: reborn-coordinator # labels only here; tags are set in `publish`
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: coordinator
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=reborn-coordinator-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=reborn-coordinator-${{ matrix.arch }}
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+      - name: Export digest
+        if: env.PUSH == 'true'
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          digest='${{ steps.build.outputs.digest }}'
+          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: env.PUSH == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Multi-arch manifest
+    needs: [build]
+    if: github.event_name == 'push' || inputs.push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+            type=raw,value=edge,enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=sha,prefix=sha-,enable=${{ github.event_name == 'workflow_dispatch' }}
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+      - name: Inspect
+        shell: bash
+        run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
