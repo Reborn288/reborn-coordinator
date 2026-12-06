@@ -5,6 +5,8 @@
 use reborn_core::Secret;
 use reborn_providers::net_guard::{NetPolicy, guarded_client};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
@@ -270,7 +272,9 @@ pub fn external_nzb_document(
 pub struct TelegramClient {
     http: reqwest::Client,
     endpoint: TelegramEndpoint,
-    pacing: tokio::sync::Mutex<TelegramPacing>,
+    /// One limiter per chat: Telegram limits each chat separately, so the
+    /// hourly summary to its group never waits behind NZB backups to another.
+    pacing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<TelegramPacing>>>>,
 }
 
 #[derive(Default)]
@@ -317,7 +321,7 @@ impl TelegramClient {
         Ok(Self {
             http,
             endpoint,
-            pacing: tokio::sync::Mutex::new(TelegramPacing::default()),
+            pacing: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -329,8 +333,15 @@ impl TelegramClient {
         )
     }
 
-    async fn begin_send(&self, chat_id: &str) -> tokio::sync::MutexGuard<'_, TelegramPacing> {
-        let mut pacing = self.pacing.lock().await;
+    async fn begin_send(&self, chat_id: &str) -> tokio::sync::OwnedMutexGuard<TelegramPacing> {
+        let limiter = Arc::clone(
+            self.pacing
+                .lock()
+                .unwrap()
+                .entry(chat_id.trim().to_string())
+                .or_default(),
+        );
+        let mut pacing = limiter.lock_owned().await;
         let spacing = send_spacing(chat_id).max(pacing.last_spacing);
         let now = tokio::time::Instant::now();
         let spaced_start = pacing.last_started.map(|t| t + spacing);
