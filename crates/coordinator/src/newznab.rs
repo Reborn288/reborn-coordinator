@@ -222,7 +222,7 @@ pub fn matches_cats(item: &PublicItem, cats: &[u32]) -> bool {
     cats.iter().any(|&c| c == parent || c == sub)
 }
 
-/// Human title: `Name (Year) S01E02 1080p [esp,eng]`.
+/// Human title: `Name (Year) S01E02 1080p [spa,eng]`.
 pub fn display_title(i: &PublicItem) -> String {
     let mut t = match &i.title {
         Some(name) => name.clone(),
@@ -243,17 +243,29 @@ pub fn display_title(i: &PublicItem) -> String {
     if let Some(q) = i.quality.as_deref().filter(|q| !q.is_empty()) {
         let _ = write!(t, " {q}");
     }
-    if let Some(a) = i.audio.as_deref().filter(|a| !a.is_empty()) {
-        let langs: Vec<&str> = a
-            .split(',')
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if !langs.is_empty() {
-            let _ = write!(t, " [{}]", langs.join(","));
-        }
+    if let Some(langs) = audio_langs(i.audio.as_deref()) {
+        let _ = write!(t, " [{langs}]");
     }
     t
+}
+
+/// Audio languages as published: trimmed, comma-separated and with the
+/// catalogue's `esp` shown as the ISO 639-2 code `spa`. The stored value is
+/// left as entered.
+fn audio_langs(audio: Option<&str>) -> Option<String> {
+    let langs: Vec<&str> = audio?
+        .split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            if l.eq_ignore_ascii_case("esp") {
+                "spa"
+            } else {
+                l
+            }
+        })
+        .collect();
+    (!langs.is_empty()).then(|| langs.join(","))
 }
 
 /// XML-escapes text and attribute values (drops control characters XML 1.0
@@ -371,8 +383,8 @@ pub fn results_xml(base: &str, items: &[PublicItem], offset: i64, total: i64) ->
         if let Some(y) = i.year {
             attr("year", &y.to_string());
         }
-        if let Some(a) = i.audio.as_deref().filter(|a| !a.trim().is_empty()) {
-            attr("language", a);
+        if let Some(a) = audio_langs(i.audio.as_deref()) {
+            attr("language", &a);
         }
         if let Some(q) = i.quality.as_deref().filter(|q| !q.trim().is_empty()) {
             attr("resolution", q);
@@ -482,7 +494,8 @@ mod tests {
     #[test]
     fn rss_is_escaped_and_complete() {
         let x = results_xml("https://h.example", &[item()], 0, 1);
-        assert!(x.contains("<title>W.I.T.C.H. &amp; co (2004) S02E08 HD [fra,ita,esp]</title>"));
+        assert!(x.contains("<title>W.I.T.C.H. &amp; co (2004) S02E08 HD [fra,ita,spa]</title>"));
+        assert!(x.contains("<newznab:attr name=\"language\" value=\"fra,ita,spa\"/>"));
         assert!(x.contains("<newznab:response offset=\"0\" total=\"1\"/>"));
         assert!(x.contains("url=\"https://h.example/api?t=get&amp;id=abc234\""));
         assert!(x.contains("<newznab:attr name=\"tmdbid\" value=\"137\"/>"));
@@ -492,5 +505,16 @@ mod tests {
         assert!(x.contains("value=\"A &lt;b&gt; name\""));
         assert!(x.contains("<pubDate>"));
         assert!(caps_xml().contains("tv-search available=\"yes\""));
+    }
+
+    #[test]
+    fn audio_uses_iso_spanish() {
+        assert_eq!(
+            audio_langs(Some(" ESP , eng,,")).as_deref(),
+            Some("spa,eng")
+        );
+        assert_eq!(audio_langs(Some("spa")).as_deref(), Some("spa"));
+        assert_eq!(audio_langs(Some(" , ")), None);
+        assert_eq!(audio_langs(None), None);
     }
 }
