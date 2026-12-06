@@ -148,7 +148,11 @@ async fn open_newznab_api() {
     .await;
     assert_eq!(count_items(&x), 1, "{x}");
     assert!(
-        x.contains("<title>W.I.T.C.H. (2004) S02E08 HD [esp,eng]</title>"),
+        x.contains("<title>W.I.T.C.H. (2004) S02E08 HD [spa,eng]</title>"),
+        "{x}"
+    );
+    assert!(
+        x.contains("<newznab:attr name=\"language\" value=\"spa,eng\"/>"),
         "{x}"
     );
     assert!(x.contains(&format!("{}/api?t=get&amp;id={}", s.base, ids[0])));
