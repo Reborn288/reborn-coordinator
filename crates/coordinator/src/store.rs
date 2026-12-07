@@ -434,6 +434,17 @@ DELETE FROM replica_shards WHERE nzb_id NOT IN (
     SELECT s.nzb_id FROM replica_shards s JOIN replica_tasks t ON t.shard_id = s.id
     WHERE t.available_at IS NOT NULL);
 "#,
+    r#"
+CREATE TABLE local_publications (
+    worker_id TEXT NOT NULL REFERENCES workers(id),
+    job_id TEXT NOT NULL,
+    nzb_id TEXT NOT NULL REFERENCES nzbs(id) ON DELETE CASCADE,
+    manifest_json TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (worker_id, job_id)
+) WITHOUT ROWID;
+"#,
 ];
 
 mod catalog_titles;
@@ -513,6 +524,8 @@ pub enum StoreError {
     Unauthorized,
     #[error("lease invalid or expired")]
     LeaseInvalid,
+    #[error("conflicting local publication replay")]
+    Conflict,
     #[error("invalid input: {0}")]
     Invalid(String),
 }
@@ -2651,6 +2664,9 @@ impl Store {
             return Err(StoreError::Invalid("too many files".into()));
         }
         for f in &req.files {
+            if f.size > i64::MAX as u64 {
+                return Err(StoreError::Invalid("invalid file size".into()));
+            }
             if let Some(h) = &f.sample_hash
                 && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
             {
@@ -2668,6 +2684,7 @@ impl Store {
                  JOIN nzbs n ON n.id = c.nzb_id
                  WHERE c.size = ?1 AND c.sample_hash IS NOT NULL
                    AND n.state IN ('complete','verified')
+                   AND (c.confidence <> 'unverified' OR n.state = 'verified')
                    AND (c.job_id IS NULL OR c.job_id != ?2)
                  LIMIT 1",
             )?;
@@ -2708,6 +2725,7 @@ impl Store {
                  JOIN nzbs n ON n.id = c.nzb_id
                  WHERE c.size = ?1 AND c.sample_hash = ?2
                    AND n.state IN ('complete','verified')
+                   AND (c.confidence <> 'unverified' OR n.state = 'verified')
                    AND (c.job_id IS NULL OR c.job_id != ?3)
                  LIMIT 32",
             )?;
@@ -2833,6 +2851,244 @@ impl Store {
         );
         tx.commit()?;
         Ok(DuplicateStatus::Reused)
+    }
+
+    pub fn check_local_duplicate(
+        &self,
+        req: &reborn_protocol::LocalDuplicateCheckRequest,
+    ) -> Result<reborn_protocol::DuplicateStatus, StoreError> {
+        use reborn_protocol::DuplicateStatus;
+        if req.files.len() > 1024 {
+            return Err(StoreError::Invalid("too many files".into()));
+        }
+        if req.files.is_empty() {
+            return Ok(DuplicateStatus::Unique);
+        }
+        for f in &req.files {
+            if f.size > i64::MAX as u64 {
+                return Err(StoreError::Invalid("invalid file size".into()));
+            }
+            if let Some(h) = &f.sample_hash
+                && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StoreError::Invalid("invalid sample_hash".into()));
+            }
+        }
+        let c = self.conn.lock().unwrap();
+        if req.files.iter().any(|f| f.sample_hash.is_none()) {
+            let mut s = c.prepare_cached("SELECT 1 FROM catalog_files f JOIN nzbs n ON n.id=f.nzb_id WHERE f.size=?1 AND f.sample_hash IS NOT NULL AND n.state IN ('complete','verified') AND (f.confidence <> 'unverified' OR n.state='verified') LIMIT 1")?;
+            for f in &req.files {
+                if s.query_row([f.size as i64], |_| Ok(()))
+                    .optional()?
+                    .is_none()
+                {
+                    return Ok(DuplicateStatus::Unique);
+                }
+            }
+            return Ok(DuplicateStatus::NeedSamples);
+        }
+        let mut wanted: Vec<_> = req
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.size as i64,
+                    f.sample_hash.as_deref().unwrap().to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        wanted.sort_unstable();
+        let (size, hash) = wanted.last().unwrap();
+        let mut s = c.prepare_cached("SELECT DISTINCT f.nzb_id FROM catalog_files f JOIN nzbs n ON n.id=f.nzb_id WHERE f.size=?1 AND f.sample_hash=?2 AND n.state IN ('complete','verified') AND (f.confidence <> 'unverified' OR n.state='verified') LIMIT 32")?;
+        let ids = s
+            .query_map(params![size, hash], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            let mut s =
+                c.prepare_cached("SELECT size,sample_hash FROM catalog_files WHERE nzb_id=?1")?;
+            let rows = s
+                .query_map([id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if rows.len() == wanted.len() && rows.iter().all(|(_, h)| h.is_some()) {
+                let mut got: Vec<_> = rows.into_iter().map(|(z, h)| (z, h.unwrap())).collect();
+                got.sort_unstable();
+                if got == wanted {
+                    return Ok(DuplicateStatus::Reused);
+                }
+            }
+        }
+        Ok(DuplicateStatus::Unique)
+    }
+
+    pub fn publish_local(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::LocalPublicationRequest,
+        nzb_dir: &Path,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        use reborn_protocol::{LocalMediaKind, LocalPublicationConfidence};
+        if req.confidence != LocalPublicationConfidence::Unverified
+            || req.title.trim().is_empty()
+            || req.title.len() > 512
+            || req.manifest.job_id.trim().is_empty()
+            || req.manifest.job_id.len() > 200
+            || req.manifest.format != "reborn-manifest/1"
+            || req.manifest.files.is_empty()
+            || req.manifest.files.len() > 1024
+        {
+            return Err(StoreError::Invalid(
+                "invalid local publication manifest".into(),
+            ));
+        }
+        let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
+        let xml_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(req.nzb_xml.as_bytes()));
+        if nzb.files.len() < req.manifest.files.len()
+            || nzb.files.len() > req.manifest.files.len().saturating_add(256)
+        {
+            return Err(StoreError::Invalid("file list does not match NZB".into()));
+        }
+        let mut names = std::collections::HashMap::<&str, usize>::new();
+        for f in &req.manifest.files {
+            let valid_component = |p: &str| {
+                !p.trim().is_empty()
+                    && p.len() <= 255
+                    && p != "."
+                    && p != ".."
+                    && !p.contains(['/', '\\'])
+                    && !p.chars().any(char::is_control)
+            };
+            if !valid_component(&f.publish_name)
+                || !valid_component(&f.original_name)
+                || f.path.len() > 16
+                || f.path.iter().any(|p| !valid_component(p))
+                || f.sha256.len() != 64
+                || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                || f.sample_hash
+                    .as_ref()
+                    .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                || f.size > i64::MAX as u64
+                || f.size == 0
+            {
+                return Err(StoreError::Invalid("invalid manifest file".into()));
+            }
+            *names.entry(&f.publish_name).or_default() += 1;
+        }
+        let mut data_bases: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for f in &req.manifest.files {
+            if !is_par2_ext(&f.publish_name) {
+                data_bases.insert(f.publish_name.as_str());
+                if let Some((stem, ext)) = f.publish_name.rsplit_once('.')
+                    && !stem.is_empty()
+                    && !ext.is_empty()
+                {
+                    data_bases.insert(stem);
+                }
+            }
+        }
+        let mut companions = std::collections::HashSet::new();
+        for f in &nzb.files {
+            let name = reborn_nzb::published_file_name(&f.subject);
+            if let Some(n) = names.get_mut(name) {
+                if *n == 0 {
+                    return Err(StoreError::Invalid("file list does not match NZB".into()));
+                }
+                *n -= 1;
+            } else {
+                let Some(base) = par2_companion_base(name) else {
+                    return Err(StoreError::Invalid("file list does not match NZB".into()));
+                };
+                if !data_bases.contains(base) || !companions.insert(name) {
+                    return Err(StoreError::Invalid("file list does not match NZB".into()));
+                }
+            }
+        }
+        if names.values().any(|n| *n != 0) {
+            return Err(StoreError::Invalid("file list does not match NZB".into()));
+        }
+        if req.metadata.as_ref().is_some_and(|m| {
+            m.episodes.len() > 256
+                || m.season.is_some_and(|v| v > 1000)
+                || m.episodes.iter().any(|v| *v > 10000)
+                || m.tmdb_id.is_some_and(|v| v > i64::MAX as u64)
+                || m.tvdb_id.is_some_and(|v| v > i64::MAX as u64)
+        }) {
+            return Err(StoreError::Invalid("invalid media metadata".into()));
+        }
+        {
+            let c = self.conn.lock().unwrap();
+            let existing: Option<String> = c.query_row(
+                "SELECT n.xml_sha256 FROM local_publications p JOIN nzbs n ON n.id=p.nzb_id WHERE p.worker_id=?1 AND p.job_id=?2",
+                params![worker_id, req.manifest.job_id],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(existing) = existing {
+                return if existing == xml_sha {
+                    Ok(())
+                } else {
+                    Err(StoreError::Conflict)
+                };
+            }
+        }
+        let stored = crate::nzb_storage::compress(req.nzb_xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        std::fs::create_dir_all(nzb_dir)
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let id = new_id();
+        let path = nzb_dir.join(crate::nzb_storage::file_name(&id));
+        std::fs::write(&path, stored).map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let result = (|| {
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: Option<String> = tx.query_row(
+                "SELECT n.xml_sha256 FROM local_publications p JOIN nzbs n ON n.id=p.nzb_id WHERE p.worker_id=?1 AND p.job_id=?2",
+                params![worker_id, req.manifest.job_id],
+                |r| r.get(0),
+            ).optional()?;
+            if let Some(existing) = existing {
+                if existing == xml_sha {
+                    return Ok(false);
+                }
+                return Err(StoreError::Conflict);
+            }
+            tx.execute("INSERT INTO nzbs(id,job_id,provenance,state,size,xml_sha256,created_at) VALUES(?1,NULL,'local_generated','complete',?2,?3,?4)",params![id,req.nzb_xml.len() as i64,xml_sha,now])?;
+            enqueue_replica(
+                &tx,
+                &id,
+                nzb.files.iter().map(|f| f.segments.len()).sum(),
+                now.saturating_add(3600),
+            )?;
+            let manifest = serde_json::to_string(&(&req.manifest, &req.metadata, req.confidence))
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            tx.execute("INSERT INTO local_publications(worker_id,job_id,nzb_id,manifest_json,title,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![worker_id,req.manifest.job_id,id,manifest,req.title,req.manifest.created_at])?;
+            for f in &req.manifest.files {
+                let (kind, tmdb, season, episode) = req
+                    .metadata
+                    .as_ref()
+                    .map(|m| {
+                        (
+                            Some(match m.kind {
+                                LocalMediaKind::Movie => "movie",
+                                LocalMediaKind::Tv => "series",
+                            }),
+                            m.tmdb_id.map(|x| x as i64),
+                            m.season.map(i64::from),
+                            m.episodes.first().map(|x| i64::from(*x)),
+                        )
+                    })
+                    .unwrap_or((None, None, None, None));
+                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status) VALUES(NULL,?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified')",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok()])?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })();
+        if !matches!(result, Ok(true)) {
+            let _ = std::fs::remove_file(path);
+        }
+        result.map(|_| ())
     }
 
     /// Stores the NZB and completes the job. Idempotent: repeating the same
@@ -3847,6 +4103,94 @@ mod claim_capability_tests {
                 .unwrap()
                 .is_none(),
             "only the hoster link is left"
+        );
+    }
+}
+
+#[cfg(test)]
+mod local_publication_tests {
+    use super::*;
+
+    fn setup() -> (Store, String) {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let enrollment = store.create_enrollment_token("local", 3600, 100).unwrap();
+        let (worker, _) = store
+            .register_worker(&enrollment, "local", "test", "0.1", 100)
+            .unwrap();
+        (store, worker)
+    }
+
+    fn request(job_id: &str) -> reborn_protocol::LocalPublicationRequest {
+        reborn_protocol::LocalPublicationRequest {
+            title: "Local title".into(),
+            metadata: Some(reborn_protocol::LocalMediaMetadata { kind: reborn_protocol::LocalMediaKind::Movie, tmdb_id: Some(42), tvdb_id: None, season: None, episodes: vec![] }),
+            nzb_xml: "<nzb><file subject=\"&quot;movie.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m@example.test</segment></segments></file></nzb>".into(),
+            manifest: reborn_protocol::LocalPublicationManifest {
+                format: "reborn-manifest/1".into(), job_id: job_id.into(), created_at: 100,
+                files: vec![reborn_protocol::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec!["source".into(), "Movie.mkv".into()], size: 10, sha256: "a".repeat(64), sample_hash: Some("b".repeat(64)) }],
+            },
+            confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
+        }
+    }
+
+    #[test]
+    fn local_publication_is_unverified_and_idempotent() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let req = request("local-job");
+        store.publish_local(&worker, &req, dir.path(), 101).unwrap();
+        let mut replay = req.clone();
+        replay.manifest.created_at += 1;
+        store
+            .publish_local(&worker, &replay, dir.path(), 102)
+            .unwrap();
+        replay.nzb_xml.push(' ');
+        assert!(matches!(
+            store.publish_local(&worker, &replay, dir.path(), 103),
+            Err(StoreError::Conflict)
+        ));
+        let c = store.conn.lock().unwrap();
+        let (publications, files, confidence, state): (i64, i64, String, String) = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM local_publications),(SELECT COUNT(*) FROM catalog_files), (SELECT confidence FROM catalog_files LIMIT 1),(SELECT state FROM nzbs LIMIT 1)", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            (publications, files, confidence.as_str(), state.as_str()),
+            (1, 1, "unverified", "complete")
+        );
+    }
+
+    #[test]
+    fn local_duplicate_check_is_read_only() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        store
+            .publish_local(&worker, &request("local-job"), dir.path(), 101)
+            .unwrap();
+        let query = reborn_protocol::LocalDuplicateCheckRequest {
+            scope: reborn_protocol::LocalDuplicateScope::Local,
+            files: vec![reborn_protocol::DuplicateCheckFile {
+                size: 10,
+                sample_hash: Some("b".repeat(64)),
+            }],
+        };
+        assert_eq!(
+            store.check_local_duplicate(&query).unwrap(),
+            reborn_protocol::DuplicateStatus::Unique
+        );
+        let c = store.conn.lock().unwrap();
+        c.execute("UPDATE nzbs SET state='verified'", []).unwrap();
+        drop(c);
+        assert_eq!(
+            store.check_local_duplicate(&query).unwrap(),
+            reborn_protocol::DuplicateStatus::Reused
+        );
+        let c = store.conn.lock().unwrap();
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM local_publications", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
         );
     }
 }

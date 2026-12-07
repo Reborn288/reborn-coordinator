@@ -188,6 +188,11 @@ impl From<StoreError> for ApiError {
                 "lease_invalid",
                 "assignment is no longer valid; stop posting".into(),
             ),
+            StoreError::Conflict => ApiError(
+                StatusCode::CONFLICT,
+                "conflict",
+                "local publication job ID already has different NZB content".into(),
+            ),
             StoreError::Invalid(m) => ApiError(StatusCode::BAD_REQUEST, "invalid", m),
             other => {
                 tracing::error!(error = %other, "internal error");
@@ -461,11 +466,34 @@ async fn claim(
 async fn check_duplicate(
     State(st): State<Shared>,
     Extension(WorkerId(id)): Extension<WorkerId>,
-    Json(r): Json<proto::DuplicateCheckRequest>,
+    Json(r): Json<proto::DuplicateCheckQuery>,
 ) -> ApiResult<Json<proto::DuplicateCheckResponse>> {
     let n = now();
-    let status = st.store.run(move |s| s.check_duplicate(&id, &r, n)).await?;
+    let status = st
+        .store
+        .run(move |s| match r {
+            proto::DuplicateCheckQuery::Assignment(r) => s.check_duplicate(&id, &r, n),
+            proto::DuplicateCheckQuery::Local(r) => s.check_local_duplicate(&r),
+        })
+        .await?;
     Ok(Json(proto::DuplicateCheckResponse { status }))
+}
+
+async fn local_publication(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+    Json(r): Json<proto::LocalPublicationRequest>,
+) -> ApiResult<StatusCode> {
+    if r.nzb_xml.len() > proto::MAX_NZB_BYTES {
+        return Err(bad("NZB too large"));
+    }
+    let n = now();
+    let dir = st.cfg.nzb_dir.clone();
+    st.store
+        .run(move |s| s.publish_local(&id, &r, &dir, n))
+        .await?;
+    st.replica_wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn heartbeat(
@@ -1931,6 +1959,10 @@ pub fn router(state: Shared) -> Router {
         .route("/status", post(worker_status))
         .route("/claim", post(claim))
         .route("/check-duplicate", post(check_duplicate))
+        .route(
+            "/local-publication",
+            post(local_publication).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES * 2)),
+        )
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))
@@ -2076,6 +2108,92 @@ pub fn state_with_tmdb(
                 .expect("coordinator updater initialization"),
         ),
     })
+}
+
+#[cfg(test)]
+mod local_publication_endpoint_tests {
+    use super::*;
+    use crate::store::QueueSettings;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn worker_can_publish_and_run_read_only_local_duplicate_check() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let enrollment = store.create_enrollment_token("local", 3600, now()).unwrap();
+        let (_worker, token) = store
+            .register_worker(&enrollment, "local", "test", "0.1", now())
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(
+            store,
+            AppConfig {
+                nzb_dir: tmp.path().to_path_buf(),
+                admin_password_hash: [0; 32],
+                admin_salt: [0; 16],
+                secure_cookies: false,
+                trust_proxy: false,
+                offline_after_secs: 300,
+                recommended: proto::RecommendedLimits::default(),
+                telegram: crate::telegram::TelegramEndpoint::default(),
+            },
+        );
+        let app = router(state);
+        let publication = proto::LocalPublicationRequest {
+            title: "Local title".into(), metadata: None,
+            nzb_xml: "<nzb><file subject=\"&quot;movie.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m@example.test</segment></segments></file></nzb>".into(),
+            manifest: proto::LocalPublicationManifest { format: "reborn-manifest/1".into(), job_id: "local-job".into(), created_at: 10,
+                files: vec![proto::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec!["source".into()], size: 10, sha256: "a".repeat(64), sample_hash: Some("b".repeat(64)) }] },
+            confidence: proto::LocalPublicationConfidence::Unverified,
+        };
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/worker/local-publication")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&publication).unwrap()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+            )
+        );
+        let query = proto::LocalDuplicateCheckRequest {
+            scope: proto::LocalDuplicateScope::Local,
+            files: vec![proto::DuplicateCheckFile {
+                size: 10,
+                sample_hash: Some("b".repeat(64)),
+            }],
+        };
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/worker/check-duplicate")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&query).unwrap()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let response: proto::DuplicateCheckResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            response.status,
+            proto::DuplicateStatus::Unique,
+            "unverified entries are never duplicate candidates"
+        );
+    }
 }
 
 /// Coordinator releases live in their own repository, apart from the tool's.
