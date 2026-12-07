@@ -76,6 +76,7 @@ async fn worker(
         segment_size: ByteSize(100_000),
         ca_pem: None,
         role: None,
+        enabled: true,
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);
