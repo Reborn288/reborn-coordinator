@@ -956,6 +956,7 @@ async fn list_workers(State(st): State<Shared>) -> ApiResult<Json<serde_json::Va
                             display_title: None,
                             rounds: None,
                             replica: None,
+                            uploader: None,
                         }
                     });
                     WorkerView { worker: w, current }
@@ -2194,6 +2195,35 @@ mod local_publication_endpoint_tests {
             "unverified entries are never duplicate candidates"
         );
     }
+
+    /// Catalog rows sent to the admin panel name the worker that published them.
+    #[test]
+    fn catalog_rows_carry_their_uploader() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let enrollment = store.create_enrollment_token("Ana", 3600, now()).unwrap();
+        let (worker, _) = store
+            .register_worker(&enrollment, "ana-mac", "test", "0.1", now())
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let publication = proto::LocalPublicationRequest {
+            title: "Local title".into(), metadata: None,
+            nzb_xml: "<nzb><file subject=\"&quot;movie.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m@example.test</segment></segments></file></nzb>".into(),
+            manifest: proto::LocalPublicationManifest { format: "reborn-manifest/1".into(), job_id: "who-job".into(), created_at: 10,
+                files: vec![proto::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec![], size: 10, sha256: "a".repeat(64), sample_hash: None }] },
+            confidence: proto::LocalPublicationConfidence::Unverified,
+        };
+        store
+            .publish_local(&worker, &publication, tmp.path(), now())
+            .unwrap();
+        let (rows, _) = store
+            .catalog_titles(&crate::store::CatalogFilter::default(), 10, 0)
+            .unwrap();
+        let json = serde_json::to_value(with_tmdb_catalog(&store, rows).unwrap()).unwrap();
+        assert_eq!(json[0]["uploader"]["id"], worker.as_str());
+        assert_eq!(json[0]["uploader"]["name"], "ana-mac");
+        assert_eq!(json[0]["uploader"]["invite"], "Ana");
+        assert_eq!(json[0]["uploader"]["revoked"], false);
+    }
 }
 
 /// Coordinator releases live in their own repository, apart from the tool's.
@@ -2290,6 +2320,9 @@ struct WithTmdb<T: serde::Serialize> {
     /// Catalog rows: batched replica verification summary (zero N+1).
     #[serde(skip_serializing_if = "Option::is_none")]
     replica: Option<crate::store::NzbReplicaSummary>,
+    /// Catalog rows: the worker that published the file (batched).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uploader: Option<crate::store::WorkerIdentity>,
 }
 
 fn media_key(
@@ -2311,11 +2344,15 @@ fn with_tmdb_catalog(
     )?;
     let nzb_ids: Vec<String> = rows.iter().map(|r| r.nzb_id.clone()).collect();
     let replicas = s.nzb_replica_summaries(&nzb_ids)?;
+    let worker_ids: Vec<String> = rows.iter().filter_map(|r| r.worker_id.clone()).collect();
+    let uploaders = s.worker_identities(&worker_ids)?;
     Ok(rows
         .into_iter()
         .map(|r| {
             let replica = replicas.get(&r.nzb_id).cloned();
+            let uploader = r.worker_id.as_ref().and_then(|w| uploaders.get(w).cloned());
             WithTmdb {
+                uploader,
                 tmdb: media_key(r.kind, r.tmdb_id, r.season, r.episode)
                     .and_then(|k| views.get(&k).cloned()),
                 row: r,
@@ -2346,6 +2383,7 @@ fn with_tmdb_jobs(
             display_title: titles.remove(&r.id),
             rounds: rounds.get(&r.id).copied(),
             replica: None,
+            uploader: None,
             row: r,
         })
         .collect())

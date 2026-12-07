@@ -456,6 +456,7 @@ mod replica_tasks;
 mod rounds;
 mod spools;
 mod tmdb;
+mod uploaders;
 pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{PublicItem, PublicQuery};
@@ -471,6 +472,7 @@ pub use replica_tasks::{
 pub use rounds::MAX_ROUNDS;
 pub(crate) use spools::FALLBACK;
 pub use tmdb::{MediaKey, WorkerActivity};
+pub use uploaders::WorkerIdentity;
 
 /// Setting that hides the community view from workers (absent = shown).
 pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
@@ -4131,6 +4133,36 @@ mod local_publication_tests {
             },
             confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
         }
+    }
+
+    /// The admin catalog can tell who published a local upload.
+    #[test]
+    fn local_publication_names_its_uploader() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        store
+            .publish_local(&worker, &request("who-job"), dir.path(), 101)
+            .unwrap();
+        let (rows, _) = store
+            .catalog_titles(&CatalogFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(rows[0].worker_id.as_deref(), Some(worker.as_str()));
+        store.set_worker_nick(&worker, Some("Ana")).unwrap();
+        let ids = vec![worker.clone(), worker.clone(), "unknown".to_string()];
+        let who = store.worker_identities(&ids).unwrap();
+        assert_eq!(who.len(), 1);
+        let w = &who[&worker];
+        assert_eq!(
+            (
+                w.name.as_str(),
+                w.nick.as_deref(),
+                w.invite.as_deref(),
+                w.revoked
+            ),
+            ("local", Some("Ana"), Some("local"), false)
+        );
+        store.revoke_worker(&worker, 200).unwrap();
+        assert!(store.worker_identities(&ids).unwrap()[&worker].revoked);
     }
 
     #[test]
