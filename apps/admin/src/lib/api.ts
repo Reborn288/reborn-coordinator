@@ -117,7 +117,7 @@ export const api = {
   testReplicaAccount: (input: ReplicaAccountTestInput) =>
     req<ReplicaTestResult>("POST", "/replica-accounts/test", input),
   checkNzbNow: (nzbId: string) =>
-    req<{ queued: number }>("POST", `/nzbs/${encodeURIComponent(nzbId)}/check-now`),
+    req<{ queued: number; outcome?: CheckNowOutcome }>("POST", `/nzbs/${encodeURIComponent(nzbId)}/check-now`),
   updateStatus: () => req<UpdateStatus>("GET", "/update"),
   updateCheck: () => req<UpdateStatus>("POST", "/update/check"),
   updateApply: () => req<UpdateStatus>("POST", "/update/apply"),
@@ -213,6 +213,9 @@ export interface ReplicaCheckerSummary {
   segments_total: number;
   segments_present: number;
 }
+
+/** What «check now» did: a full round, the waiting retry moved to now, or nothing (already running). */
+export type CheckNowOutcome = "started" | "advanced" | "running";
 
 export type ReplicaSummaryStatus = "verified" | "pending" | "incomplete" | "unavailable" | "unchecked";
 

@@ -445,6 +445,14 @@ CREATE TABLE local_publications (
     PRIMARY KEY (worker_id, job_id)
 ) WITHOUT ROWID;
 "#,
+    // PAR2 awareness for Omicron rounds: which segments belong to which
+    // recovery set (`par2_map`), the losses a verified NZB is known to repair
+    // with PAR2 (`known_bad`) and each finished task's remaining losses.
+    r#"
+ALTER TABLE replica_checks ADD COLUMN par2_map TEXT;
+ALTER TABLE replica_checks ADD COLUMN known_bad TEXT;
+ALTER TABLE replica_tasks ADD COLUMN final_bad TEXT;
+"#,
 ];
 
 mod catalog_titles;
@@ -467,7 +475,7 @@ pub use replica::{
     MAX_REPLICA_ACCOUNTS, ReplicaAccount, ReplicaAccountInput, ReplicaAccountTestInput,
 };
 pub use replica_tasks::{
-    NzbReplicaSummary, ReplicaLease, ReplicaPlan, ReplicaShard, enqueue_replica,
+    CheckNow, NzbReplicaSummary, ReplicaLease, ReplicaPlan, ReplicaShard, enqueue_replica,
 };
 pub use rounds::MAX_ROUNDS;
 pub(crate) use spools::FALLBACK;

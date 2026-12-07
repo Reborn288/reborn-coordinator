@@ -3,6 +3,7 @@
 use super::replica::{mark_unavailable_and_requeue_tx, record_catalog_replica_events_tx};
 use super::spools::{FALLBACK, OMICRON, ONLINE_SECS, has_online_other, omicron_available};
 use super::{Store, StoreError, hash_token};
+use crate::par2_repair::RepairMap;
 use reborn_protocol::{
     FINGERPRINT_MAX_AGE, REPLICA_LEASE_SECS, REPLICA_POLL_MAX_SECS, REPLICA_POLL_MIN_SECS,
     REPLICA_SEGMENTS_PER_CONNECTION, ReplicaAssignment, ReplicaBodyStatus, ReplicaReport,
@@ -255,6 +256,12 @@ impl Task {
         Ok(bad.into_iter().collect())
     }
 
+    /// Segment index in NZB order. Maintenance shards already use absolute
+    /// indices and start at 0.
+    fn absolute(&self, index: u32) -> u32 {
+        (self.first_segment as u32).saturating_add(index)
+    }
+
     fn audit_indices(&self) -> Vec<u32> {
         let selected = self.selected();
         let mut audit = BTreeSet::new();
@@ -313,6 +320,23 @@ fn finalize_task(
     bad: &[u32],
     now: i64,
 ) -> Result<(), StoreError> {
+    let mut bad = bad.to_vec();
+    if task.maintenance && !bad.is_empty() {
+        // Losses the last full round already found repairable with PAR2 are
+        // expected; anything new is checked segment by segment before
+        // deciding, because manual and indexer uploads cannot be published
+        // again.
+        let known = known_bad(tx, &task.nzb)?;
+        let fresh = bad
+            .iter()
+            .filter(|&&i| !known.contains(&task.absolute(i)))
+            .count();
+        if fresh > 0 {
+            return recheck_in_full(tx, task, now, fresh);
+        }
+        bad.clear();
+    }
+    let bad = &bad[..];
     let bad_count = bad.len() as u32;
     let present = task.end - task.start - bad_count;
     let created: i64 = tx.query_row(
@@ -328,18 +352,22 @@ fn finalize_task(
                 .find(|&at| at > now)
         })
         .flatten();
+    let final_bad = (next.is_none() && !bad.is_empty())
+        .then(|| encode(&bad.iter().map(|&i| task.absolute(i)).collect::<Vec<_>>()))
+        .transpose()?;
     tx.execute(
         "UPDATE replica_tasks SET stage = ?2, subset = ?3, due_at = COALESCE(?4, due_at),
                 available_at = ?4, checker = NULL, account_id = NULL, token_hash = NULL,
                 primary_checker = NULL, primary_bad = NULL, audit_checker = NULL, audit_bad = NULL,
-                bad_count = ?5, present = ?6 WHERE id = ?1",
+                bad_count = ?5, present = ?6, final_bad = ?7 WHERE id = ?1",
         params![
             task.id,
             if next.is_some() { "primary" } else { "done" },
             next.map(|_| encode(bad)).transpose()?,
             next,
             bad_count,
-            present
+            present,
+            final_bad
         ],
     )?;
     let (active, failing, present): (i64, i64, i64) = tx.query_row(
@@ -355,19 +383,10 @@ fn finalize_task(
             params![task.nzb, present, now],
         )?;
     }
-    if !bad.is_empty() && next.is_none() {
-        let reason = if task.maintenance {
-            "Omicron maintenance found missing or corrupt segments"
-        } else {
-            "Omicron still missing or corrupt after the replication window"
-        };
-        if task.maintenance {
-            tx.execute(
-                "UPDATE replica_checks SET present = MAX(0, total - ?2) WHERE nzb_id = ?1",
-                params![task.nzb, bad_count],
-            )?;
-        }
-        return unavailable(tx, task, now, reason);
+    if failing > 0 && active == 0 {
+        // Every task of the round is done and the replication window is
+        // over: decide with PAR2 whether the losses are still repairable.
+        return close_with_losses(tx, task, now);
     }
     if failing > 0 {
         tx.execute(
@@ -385,8 +404,9 @@ fn finalize_task(
         )?;
         tx.execute(
             "UPDATE replica_checks SET status = 'verified', checked_at = ?2, plan_at = ?3,
-                    force_full = 0 WHERE nzb_id = ?1",
-            params![task.nzb, now, now + DAY],
+                    force_full = 0,
+                    known_bad = CASE WHEN ?4 THEN known_bad END WHERE nzb_id = ?1",
+            params![task.nzb, now, now + DAY, task.maintenance],
         )?;
         if promoted > 0 {
             tx.execute(
@@ -406,6 +426,131 @@ fn finalize_task(
         drop_closed_round(tx, &task.nzb)?;
     }
     Ok(())
+}
+
+fn known_bad(tx: &Transaction<'_>, nzb: &str) -> Result<BTreeSet<u32>, StoreError> {
+    let known: Option<String> = tx
+        .query_row(
+            "SELECT known_bad FROM replica_checks WHERE nzb_id = ?1",
+            [nzb],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(known
+        .as_deref()
+        .and_then(|k| serde_json::from_str::<Vec<u32>>(k).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect())
+}
+
+/// A maintenance sample found losses the last full round did not: close the
+/// sample and plan a full round. The NZB stays published meanwhile; the full
+/// round decides with PAR2 whether it is still repairable.
+fn recheck_in_full(
+    tx: &Transaction<'_>,
+    task: &Task,
+    now: i64,
+    fresh: usize,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE replica_tasks SET available_at = NULL, checker = NULL, account_id = NULL,
+                token_hash = NULL, stage = 'done'
+         WHERE shard_id IN (SELECT id FROM replica_shards WHERE nzb_id = ?1)",
+        [&task.nzb],
+    )?;
+    tx.execute(
+        "UPDATE replica_checks SET force_full = 1, plan_at = ?2 WHERE nzb_id = ?1",
+        params![task.nzb, now],
+    )?;
+    record_catalog_replica_events_tx(
+        tx,
+        &task.nzb,
+        "replica_recheck",
+        Some(&format!(
+            "Omicron maintenance found {fresh} new missing or corrupt segments; checking all of them"
+        )),
+        now,
+    )?;
+    drop_closed_round(tx, &task.nzb)
+}
+
+/// Closes a round that ended with missing or corrupt segments. It stays
+/// published, as verified, when its PAR2 volumes can rebuild them; otherwise
+/// it becomes unavailable (and its job, if any, is queued again).
+fn close_with_losses(tx: &Transaction<'_>, task: &Task, now: i64) -> Result<(), StoreError> {
+    let mut bad = BTreeSet::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT t.final_bad FROM replica_shards s JOIN replica_tasks t ON t.shard_id = s.id
+             WHERE s.nzb_id = ?1 AND s.version = ?2 AND t.final_bad IS NOT NULL",
+        )?;
+        for row in st.query_map(params![task.nzb, task.version], |r| r.get::<_, String>(0))? {
+            bad.extend(json::<Vec<u32>>(&row?)?);
+        }
+    }
+    let map: Option<String> = tx
+        .query_row(
+            "SELECT par2_map FROM replica_checks WHERE nzb_id = ?1",
+            [&task.nzb],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let verdict = map
+        .as_deref()
+        .and_then(|m| serde_json::from_str::<RepairMap>(m).ok())
+        .map(|m| m.verdict(&bad));
+    match verdict {
+        Some(v) if v.repairable && !bad.is_empty() => {
+            let promoted = tx.execute(
+                "UPDATE nzbs SET state = 'verified' WHERE id = ?1 AND state != 'verified'",
+                [&task.nzb],
+            )?;
+            tx.execute(
+                "UPDATE replica_checks SET status = 'verified', checked_at = ?2, plan_at = ?3,
+                        force_full = 0, known_bad = ?4 WHERE nzb_id = ?1",
+                params![task.nzb, now, now + DAY, encode(&bad)?],
+            )?;
+            if promoted > 0 {
+                tx.execute(
+                    "UPDATE catalog_files SET last_verified_at = ?2 WHERE nzb_id = ?1",
+                    params![task.nzb, now],
+                )?;
+            }
+            let detail = format!(
+                "Omicron, repairable with PAR2: {} segments missing or corrupt, up to {} of {} recovery blocks needed",
+                bad.len(),
+                v.needed,
+                v.available
+            );
+            record_catalog_replica_events_tx(
+                tx,
+                &task.nzb,
+                "replica_verified",
+                Some(&detail),
+                now,
+            )?;
+            drop_closed_round(tx, &task.nzb)
+        }
+        v => {
+            let par2 = v.map_or_else(
+                || "no PAR2 map".to_string(),
+                |v| {
+                    format!(
+                        "PAR2 needs up to {} recovery blocks, {} intact",
+                        v.needed, v.available
+                    )
+                },
+            );
+            let reason = format!(
+                "Omicron still missing or corrupt after the replication window: {} segments, {par2}",
+                bad.len()
+            );
+            unavailable(tx, task, now, &reason)
+        }
+    }
 }
 
 fn differences(first: &[u32], second: &[u32], task: &Task) -> Vec<u32> {
@@ -833,9 +978,52 @@ impl Store {
         Ok(())
     }
 
-    pub fn trigger_replica_check_now(&self, nzb_id: &str, now: i64) -> Result<usize, StoreError> {
+    /// Stores which segments belong to which PAR2 set, read from the NZB
+    /// when its round is planned.
+    pub fn set_replica_repair_map(&self, nzb_id: &str, map: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE replica_checks SET par2_map = ?2 WHERE nzb_id = ?1",
+            params![nzb_id, map],
+        )?;
+        Ok(())
+    }
+
+    /// The admin's «check now». A round that is being checked is left alone
+    /// (starting it again would throw away its work); one waiting for a retry
+    /// of its missing segments is moved to now; otherwise a full round starts.
+    pub fn trigger_replica_check_now(
+        &self,
+        nzb_id: &str,
+        now: i64,
+    ) -> Result<CheckNow, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
+        let (queued, waiting, open): (bool, i64, i64) = tx
+            .query_row(
+                "SELECT r.plan_at IS NOT NULL AND r.plan_at <= ?2,
+                        (SELECT COUNT(*) FROM replica_shards s JOIN replica_tasks t ON t.shard_id = s.id
+                         WHERE s.nzb_id = ?1 AND t.available_at > ?2 AND t.checker IS NULL),
+                        (SELECT COUNT(*) FROM replica_shards s JOIN replica_tasks t ON t.shard_id = s.id
+                         WHERE s.nzb_id = ?1 AND t.available_at IS NOT NULL)
+                 FROM replica_checks r WHERE r.nzb_id = ?1",
+                params![nzb_id, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        if waiting > 0 {
+            tx.execute(
+                "UPDATE replica_tasks SET available_at = ?2, due_at = ?2
+                 WHERE available_at > ?2 AND checker IS NULL
+                   AND shard_id IN (SELECT id FROM replica_shards WHERE nzb_id = ?1)",
+                params![nzb_id, now],
+            )?;
+            tx.commit()?;
+            return Ok(CheckNow::Advanced);
+        }
+        if queued || open > 0 {
+            return Ok(CheckNow::Running);
+        }
         if tx.execute(
             "UPDATE replica_checks SET version = version + 1, status = 'pending', force_full = 1,
                     plan_at = ?2, present = 0 WHERE nzb_id = ?1",
@@ -847,7 +1035,7 @@ impl Store {
         // Keep unavailable publications hidden until a fresh check succeeds.
         tx.execute("DELETE FROM replica_shards WHERE nzb_id = ?1", [nzb_id])?;
         tx.commit()?;
-        Ok(1)
+        Ok(CheckNow::Started)
     }
 
     pub fn public_nzb_visible_at(&self, id: &str, now: i64) -> Result<bool, StoreError> {
@@ -944,6 +1132,18 @@ impl Store {
             gating: omicron_available(&c, now)?,
         })
     }
+}
+
+/// What «check now» did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckNow {
+    /// A full round was queued.
+    Started,
+    /// The waiting retry of the missing segments was moved to now.
+    Advanced,
+    /// A round is already being checked; nothing changed.
+    Running,
 }
 
 #[derive(Debug, Clone, Serialize)]

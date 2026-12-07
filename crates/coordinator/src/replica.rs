@@ -176,14 +176,21 @@ pub async fn materialize(
         let xml = crate::nzb_storage::decode(&stored, reborn_protocol::MAX_NZB_BYTES)
             .map_err(|e| e.to_string())?;
         let nzb = Nzb::parse(&xml).map_err(|e| e.to_string())?;
-        prepare_shards(nzb, maintenance).map_err(|e| e.to_string())
+        let map = serde_json::to_string(&crate::par2_repair::RepairMap::from_nzb(&nzb))
+            .map_err(|e| e.to_string())?;
+        let shards = prepare_shards(nzb, maintenance).map_err(|e| e.to_string())?;
+        Ok::<_, String>((shards, map))
     })
     .await
     .map_err(|e| StoreError::Invalid(e.to_string()))?
     .map_err(StoreError::Invalid)?;
+    let (shards, map) = shards;
     let plan = plan.clone();
     store
-        .run(move |s| s.install_replica_plan(&plan, &shards, now))
+        .run(move |s| {
+            s.set_replica_repair_map(&plan.nzb_id, &map)?;
+            s.install_replica_plan(&plan, &shards, now)
+        })
         .await?;
     Ok(())
 }

@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import ExternalNzbQueue from "../components/ExternalNzbQueue";
 import { KindTabs, MetaChips, MetaEditor, type KindTab } from "../components/Media";
 import { Button, Card, Chip, Drawer, EmptyState, Input, LinkButton, Notice, Poster, Select, Spinner, Status, cn, formatBytes, type Tone } from "../components/ui";
-import { api, type CatalogEvent, type CatalogRow, type Kind, type NzbReplicaSummary, type ReplicaSummaryStatus, type TmdbView } from "../lib/api";
+import { api, type CatalogEvent, type CheckNowOutcome, type CatalogRow, type Kind, type NzbReplicaSummary, type ReplicaSummaryStatus, type TmdbView } from "../lib/api";
 import { ago, pad2, stateTone, tmdbUrl } from "../lib/format";
 
 /** One card: every file of a film, or every episode file of a series. */
@@ -161,6 +161,34 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
       onError(String((e as Error).message));
     }
   };
+  // «Check now» runs in the background: say what it did and refresh until a
+  // result newer than the click arrives (or two minutes pass).
+  const [check, setCheck] = useState<{ outcome: CheckNowOutcome; since: number; done: boolean } | null>(null);
+  const checkNow = async () => {
+    const since = Math.floor(Date.now() / 1000);
+    try {
+      const res = await api.checkNzbNow(r.nzb_id);
+      setCheck({ outcome: res.outcome ?? "started", since, done: false });
+      await reload();
+    } catch (e) {
+      onError(String((e as Error).message));
+    }
+  };
+  const checkedAt = r.replica?.checked_at ?? 0;
+  const checkDone = !!check && checkedAt >= check.since;
+  useEffect(() => {
+    if (!check || check.done) return;
+    if (checkDone) {
+      setCheck({ ...check, done: true });
+      return;
+    }
+    if (Date.now() / 1000 - check.since > 120) {
+      setCheck(null);
+      return;
+    }
+    const timer = setTimeout(() => void reload(), 3000);
+    return () => clearTimeout(timer);
+  }, [check, checkDone, r, reload]);
   const toggleEvents = async () => {
     const next = !showEvents;
     setShowEvents(next);
@@ -236,11 +264,19 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
                 size="sm"
                 variant="outline"
                 className="ml-auto h-7 px-2 text-xs"
-                onClick={() => run(() => api.checkNzbNow(r.nzb_id))}
+                disabled={!!check && !check.done}
+                onClick={() => void checkNow()}
               >
-                <ShieldCheck size={13} /> {t("catalog.replicaCheckNow")}
+                {check && !check.done ? <Spinner className="size-3" /> : <ShieldCheck size={13} />} {t("catalog.replicaCheckNow")}
               </Button>
             </div>
+            {check && (
+              <div className={cn("mt-1 text-[11px]", check.done ? "text-good" : "text-muted")} role="status">
+                {check.done
+                  ? t("catalog.replicaDone")
+                  : `${t(check.outcome === "started" ? "catalog.replicaQueued" : check.outcome === "advanced" ? "catalog.replicaAdvanced" : "catalog.replicaRunning")} · ${t("catalog.replicaChecking")}`}
+              </div>
+            )}
             {r.replica && r.replica.checks.length > 0 && (
               <ul className="mt-2 divide-y divide-line/50 text-[11px]">
                 {r.replica.checks.map((check) => (
