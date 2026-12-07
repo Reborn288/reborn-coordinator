@@ -383,6 +383,8 @@ export interface CatalogRow {
   match_status?: string | null;
   warnings?: string[];
   replica?: NzbReplicaSummary | null;
+  /** Worker that published the file. */
+  uploader?: { id: string; name: string; nick?: string | null; invite?: string | null; revoked: boolean } | null;
 }
 export interface ExternalNzbJob {
   guid: string;

@@ -206,7 +206,21 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
             ))}
           </div>
           <div className="mt-1 text-xs text-muted">
-            {t("catalog.published", { when: ago(r.published_at, i18n.language) })} · {t(`states.${r.provenance}`, r.provenance)}
+            {t("catalog.published", { when: ago(r.published_at, i18n.language) })} ·{" "}
+            {r.uploader ? (
+              <span title={r.uploader.id}>
+                {t("catalog.uploadedBy", { who: r.uploader.nick ?? r.uploader.name })}
+                {r.uploader.invite && r.uploader.invite !== (r.uploader.nick ?? r.uploader.name) && ` (${t("catalog.invite", { label: r.uploader.invite })})`}
+                {r.uploader.revoked && (
+                  <>
+                    {" "}
+                    <Status tone="bad">{t("workers.revoked")}</Status>
+                  </>
+                )}
+              </span>
+            ) : (
+              t(`states.${r.provenance}`, r.provenance)
+            )}
           </div>
           {r.sha256 && <div className="mt-0.5 truncate font-mono text-[11px] text-muted">SHA-256 {r.sha256}</div>}
           <div className="mt-2 rounded-md border border-line bg-surface-2/60 p-2 text-xs">

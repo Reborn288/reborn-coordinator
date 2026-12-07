@@ -1,5 +1,5 @@
 use reborn_coordinator::{api, serve, store};
-use reborn_core::{ByteSize, Secret};
+use reborn_core::{ByteRate, ByteSize, Secret};
 use reborn_providers::net_guard::NetPolicy;
 use reborn_testkit::alldebrid_mock::{AllDebridMock, MOCK_API_KEY, MockLink};
 use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
@@ -62,6 +62,17 @@ async fn worker(
     nntp: &MockNntp,
     name: &str,
 ) -> (Arc<WorkerContext>, tempfile::TempDir) {
+    worker_with(c, ad, nntp, name, |_| {}).await
+}
+
+/// Like [`worker`], adjusting the worker's configuration first.
+async fn worker_with(
+    c: &Coord,
+    ad: &AllDebridMock,
+    nntp: &MockNntp,
+    name: &str,
+    tweak: impl FnOnce(&mut WorkerConfig),
+) -> (Arc<WorkerContext>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = WorkerConfig::default();
     cfg.usenet_profiles.push(UsenetProfile {
@@ -76,9 +87,11 @@ async fn worker(
         segment_size: ByteSize(100_000),
         ca_pem: None,
         role: None,
+        enabled: true,
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);
+    tweak(&mut cfg);
     let secrets = Arc::new(MemorySecretStore::default());
     secrets
         .set(names::ALLDEBRID_API_KEY, &Secret::new(MOCK_API_KEY))
@@ -909,8 +922,8 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
     let origin = HttpOrigin::start().await;
     let nntp = MockNntp::start(MockNntpConfig::default()).await;
 
-    // Large enough that the stop reliably lands mid-file (the 4 MiB buffer
-    // budget backpressures posting; 2000 segments cannot finish in one poll).
+    // Large enough that the stop reliably lands mid-file (2000 segments at
+    // the throttled rate below).
     let file_size = 200_000_000u64;
     let url = origin.add("movie", FileSpec::new(file_size, 31337));
     let link = "https://hoster.example/restart-movie";
@@ -926,7 +939,12 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
     );
     assert_eq!(c.store.import_links(link, 0, api::now()).unwrap().added, 1);
 
-    let (w, _dir) = worker(&c, &ad, &nntp, "restart-worker").await;
+    // Throttled: against local mocks the SIMD encoder posts 200 MB in under
+    // a second, before any progress heartbeat; at 20 MB/s it takes ~10 s.
+    let (w, _dir) = worker_with(&c, &ad, &nntp, "restart-worker", |cfg| {
+        cfg.limits.upload = ByteRate(20_000_000);
+    })
+    .await;
     let stop = CancellationToken::new();
     let client = Arc::new(coordinated::client_for(&w).unwrap());
     let run = tokio::spawn(coordinated::run_loop(
@@ -1051,11 +1069,12 @@ async fn submits_completion_while_the_prefetched_link_is_still_resolving() {
             filename: "p2.bin".into(),
             size: size2,
             download_urls: vec![url2],
-            delayed_polls: 0,
+            // The worker unlocks directly; a delayed link keeps the
+            // prefetch resolving (polled every 5 s) while job 1 finishes.
+            delayed_polls: 2,
             error: None,
         },
     );
-    let (prefetch_started, release_prefetch) = ad.block_infos(link2);
     let links = format!("{link1},10\n{link2},0\n");
     assert_eq!(
         c.store.import_links(&links, 0, api::now()).unwrap().added,
@@ -1073,10 +1092,14 @@ async fn submits_completion_while_the_prefetched_link_is_still_resolving() {
         None,
     ));
 
-    tokio::time::timeout(Duration::from_secs(10), prefetch_started)
-        .await
-        .expect("the worker requested the second link")
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ad.unlock_count(link2) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker requested the second link");
+    let prefetch_started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(5), async {
         while c.store.stats(api::now(), 300).unwrap().jobs_completed != 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1084,8 +1107,10 @@ async fn submits_completion_while_the_prefetched_link_is_still_resolving() {
     })
     .await
     .expect("the coordinator accepts the first result before the next link resolves");
-    assert_eq!(ad.unlock_count(link2), 0);
-    release_prefetch.send(()).unwrap();
+    // Accepted while the second link was still being generated (it needs
+    // two 5 s polls), and without unlocking it again.
+    assert!(prefetch_started.elapsed() < Duration::from_secs(10));
+    assert_eq!(ad.unlock_count(link2), 1);
     // Both jobs complete.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
