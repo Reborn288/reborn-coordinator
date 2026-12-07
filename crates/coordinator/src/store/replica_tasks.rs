@@ -278,6 +278,20 @@ fn make_available(tx: &Transaction<'_>, task: i64, at: i64) -> Result<(), StoreE
     Ok(())
 }
 
+/// Drops `nzb`'s shards (and, by cascade, its tasks) once no task of the
+/// round is still waiting. The segment list is only needed while a round is
+/// open; the next round rebuilds it from the stored NZB file, and results
+/// stay in `replica_checks` and `replica_reports`.
+fn drop_closed_round(tx: &Transaction<'_>, nzb: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM replica_shards WHERE nzb_id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM replica_tasks t JOIN replica_shards s ON s.id = t.shard_id
+             WHERE s.nzb_id = ?1 AND t.available_at IS NOT NULL)",
+        [nzb],
+    )?;
+    Ok(())
+}
+
 fn unavailable(tx: &Transaction<'_>, task: &Task, now: i64, why: &str) -> Result<(), StoreError> {
     tx.execute(
         "UPDATE replica_tasks SET available_at = NULL, token_hash = NULL, stage = 'done'
@@ -290,7 +304,7 @@ fn unavailable(tx: &Transaction<'_>, task: &Task, now: i64, why: &str) -> Result
         params![task.nzb, now],
     )?;
     mark_unavailable_and_requeue_tx(tx, &task.nzb, why, now)?;
-    Ok(())
+    drop_closed_round(tx, &task.nzb)
 }
 
 fn finalize_task(
@@ -387,6 +401,9 @@ fn finalize_task(
                 now,
             )?;
         }
+    }
+    if active == 0 {
+        drop_closed_round(tx, &task.nzb)?;
     }
     Ok(())
 }

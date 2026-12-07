@@ -425,6 +425,15 @@ CREATE TABLE job_unavailable_reports (
     PRIMARY KEY (job_id, account, worker_id)
 );
 "#,
+    // Segment lists of closed Omicron rounds were kept forever (one copy of
+    // every NZB's message-ids, gigabytes on busy coordinators). Only open
+    // rounds need them; the next round rebuilds them from the NZB file.
+    // Their finished tasks go with them (ON DELETE CASCADE).
+    r#"
+DELETE FROM replica_shards WHERE nzb_id NOT IN (
+    SELECT s.nzb_id FROM replica_shards s JOIN replica_tasks t ON t.shard_id = s.id
+    WHERE t.available_at IS NOT NULL);
+"#,
 ];
 
 mod catalog_titles;

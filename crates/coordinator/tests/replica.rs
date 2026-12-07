@@ -582,6 +582,54 @@ async fn retries_only_missing_or_corrupt_segments_and_requeues_at_24_hours() {
 }
 
 #[tokio::test]
+async fn closed_rounds_drop_their_segment_lists_and_the_next_round_rebuilds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    let store = Store::open(&db, Default::default()).unwrap();
+    let shards = || -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM replica_shards", [], |r| r.get(0))
+            .unwrap()
+    };
+    let t = 100_000;
+    let id = store
+        .import_nzb(
+            &fixture_xml(3),
+            "manual_import",
+            None,
+            "probable",
+            dir.path(),
+            t,
+        )
+        .unwrap();
+    let worker = register_worker(&store, t);
+    let mut f = fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t);
+    poll(&store, &worker, &f, 4, t + 3600);
+    plan_next(&store, dir.path(), t + 3600).await;
+    assert_eq!(shards(), 1, "an open round keeps its segment list");
+    let a = lease(&store, &worker, t + 3600);
+    reply(&store, &worker, &a, verdict(&a, &[]), t + 3600);
+    assert_eq!(status(&store, &id), "verified");
+    assert_eq!(shards(), 0, "a closed round drops its segment list");
+    assert_eq!(store.replica_stats(t + 3600).unwrap().verified, 1);
+    // A late duplicate of the accepted report is still acknowledged.
+    reply(&store, &worker, &a, verdict(&a, &[]), t + 3601);
+
+    // Daily maintenance rebuilds the list from the stored NZB file.
+    let next = t + 3600 + 86_400;
+    f.measured_at = next;
+    poll(&store, &worker, &f, 4, next);
+    plan_next(&store, dir.path(), next).await;
+    assert_eq!(shards(), 1);
+    let m = lease(&store, &worker, next);
+    assert!(!decode_replica(&m.segments).unwrap().is_empty());
+    reply(&store, &worker, &m, verdict(&m, &[]), next);
+    assert_eq!(status(&store, &id), "verified");
+    assert_eq!(shards(), 0);
+}
+
+#[tokio::test]
 async fn cross_check_disagreement_goes_to_an_independent_third_checker() {
     let store = Store::open_in_memory(Default::default()).unwrap();
     let dir = tempfile::tempdir().unwrap();
