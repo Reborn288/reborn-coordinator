@@ -1463,9 +1463,12 @@ fn migration_drops_segment_lists_of_closed_replica_rounds() {
     {
         let mut conn = rusqlite::Connection::open(&db).unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        let prev = reborn_coordinator::store::MIGRATIONS;
-        let prev = &prev[..prev.len() - 1];
-        Migrations::new(prev.iter().map(|m| M::up(m)).collect())
+        let migrations = reborn_coordinator::store::MIGRATIONS;
+        let cleanup = migrations
+            .iter()
+            .position(|sql| sql.contains("DELETE FROM replica_shards WHERE nzb_id NOT IN"))
+            .expect("replica shard cleanup migration");
+        Migrations::new(migrations[..cleanup].iter().map(|m| M::up(m)).collect())
             .to_latest(&mut conn)
             .unwrap();
         // `open` has a task still waiting; `closed` finished its round.
