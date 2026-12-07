@@ -1407,8 +1407,9 @@ fn migration_adds_not_before_to_an_existing_database() {
         let mut conn = rusqlite::Connection::open(&db).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         let prev = reborn_coordinator::store::MIGRATIONS;
-        // before `not_before` and the per-account down reports
-        let prev = &prev[..prev.len() - 2];
+        // before `not_before`, the per-account down reports and the
+        // closed-round shard cleanup
+        let prev = &prev[..prev.len() - 3];
         Migrations::new(prev.iter().map(|m| M::up(m)).collect())
             .to_latest(&mut conn)
             .unwrap();
@@ -1451,6 +1452,77 @@ fn migration_adds_not_before_to_an_existing_database() {
     assert!(
         s.claim(&w2, 66).unwrap().is_some(),
         "claimable after the delay"
+    );
+}
+
+#[test]
+fn migration_drops_segment_lists_of_closed_replica_rounds() {
+    use rusqlite_migration::{M, Migrations};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    {
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let prev = reborn_coordinator::store::MIGRATIONS;
+        let prev = &prev[..prev.len() - 1];
+        Migrations::new(prev.iter().map(|m| M::up(m)).collect())
+            .to_latest(&mut conn)
+            .unwrap();
+        // `open` has a task still waiting; `closed` finished its round.
+        for (nzb, available) in [("open", Some(10)), ("closed", None)] {
+            conn.execute(
+                "INSERT INTO nzbs (id, provenance, state, size, xml_sha256, created_at)
+                 VALUES (?1, 'manual_import', 'complete', 1, 'x', 1)",
+                [nzb],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO replica_checks (nzb_id, status, version) VALUES (?1, 'verified', 1)",
+                [nzb],
+            )
+            .unwrap();
+            for first in [0, 1] {
+                conn.execute(
+                    "INSERT INTO replica_shards (nzb_id, version, first_segment, segments, segment_count, bodies)
+                     VALUES (?1, 1, ?2, x'00', 1, '[]')",
+                    rusqlite::params![nzb, first],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO replica_tasks (shard_id, first_idx, end_idx, maintenance, due_at, available_at, stage)
+                     VALUES (last_insert_rowid(), 0, 1, 0, 1, ?1, ?2)",
+                    rusqlite::params![
+                        if first == 0 { available } else { None },
+                        if first == 0 && available.is_some() { "primary" } else { "done" }
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+    drop(Store::open(&db, settings()).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count = |sql: &str, nzb: &str| -> i64 { conn.query_row(sql, [nzb], |r| r.get(0)).unwrap() };
+    let shards = "SELECT COUNT(*) FROM replica_shards WHERE nzb_id = ?1";
+    let tasks = "SELECT COUNT(*) FROM replica_tasks t JOIN replica_shards s ON s.id = t.shard_id
+                 WHERE s.nzb_id = ?1";
+    assert_eq!(count(shards, "open"), 2, "open rounds are untouched");
+    assert_eq!(count(tasks, "open"), 2);
+    assert_eq!(count(shards, "closed"), 0, "closed rounds lose their lists");
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM replica_tasks", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2,
+        "finished tasks go with their shards"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM replica_checks WHERE nzb_id = ?1",
+            "closed"
+        ),
+        1,
+        "the verdict is kept"
     );
 }
 
