@@ -11,18 +11,18 @@ publish = false
 [workspace.dependencies]
 # Shared with the Reborn tool (worker, CLI, desktop). Pinned to one of its
 # release tags or to a shared commit while testing unreleased changes.
-reborn-core = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-media = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-yenc = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-nzb = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-nntp = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-providers = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-provider-alldebrid = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-protocol = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-indexers = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-updater = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-testkit = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
-reborn-worker = { git = "https://github.com/Reborn288/reborn", rev = "b45c04f17b504b24a7b8b384dffc827da318c67b" }
+reborn-core = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-media = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-yenc = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-nzb = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-nntp = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-providers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-provider-alldebrid = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-protocol = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-indexers = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-updater = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-testkit = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
+reborn-worker = { git = "https://github.com/Reborn288/reborn", tag = "v0.1.24" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }
