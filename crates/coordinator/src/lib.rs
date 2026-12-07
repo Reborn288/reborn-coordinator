@@ -9,6 +9,7 @@ pub mod identify;
 pub mod media;
 pub mod newznab;
 pub mod nzb_storage;
+pub mod par2_repair;
 pub mod replica;
 pub mod stats_report;
 pub mod store;

@@ -87,6 +87,10 @@ const es = {
     anyReplica: "Cualquier réplica",
     replicaCheckNow: "Comprobar ahora",
     replicaQueued: "Comprobación encolada",
+    replicaAdvanced: "Reintento adelantado: se comprueba ahora lo que faltaba",
+    replicaRunning: "Ya se está comprobando; espera al resultado",
+    replicaChecking: "Comprobando…",
+    replicaDone: "Comprobación terminada",
     replicaCoordinator: "Coordinador", replicaReports_one: "{{count}} comprobación", replicaReports_other: "{{count}} comprobaciones",
     replicaSegments: "{{present}} de {{total}} segmentos",
     replica: {
@@ -209,6 +213,10 @@ const en: typeof es = {
     anyReplica: "Any replica",
     replicaCheckNow: "Check now",
     replicaQueued: "Verification queued",
+    replicaAdvanced: "Retry moved forward: the missing segments are being checked now",
+    replicaRunning: "Already being checked; wait for the result",
+    replicaChecking: "Checking…",
+    replicaDone: "Check finished",
     replicaCoordinator: "Coordinator", replicaReports_one: "{{count}} check", replicaReports_other: "{{count}} checks",
     replicaSegments: "{{present}} of {{total}} segments",
     replica: {

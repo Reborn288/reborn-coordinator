@@ -695,7 +695,194 @@ async fn cross_check_disagreement_goes_to_an_independent_third_checker() {
         verdict(&maintenance, &[0]),
         tomorrow,
     );
+    // A loss found by a maintenance sample is not final: the NZB stays
+    // published and a full round checks every segment (no PAR2 here, so the
+    // loss cannot be repaired and the full round gives it up).
+    assert_eq!(status(&store, &id), "verified");
+    plan_next(&store, dir.path(), tomorrow).await;
+    let full = lease(&store, &workers[0], tomorrow);
+    assert_eq!(decode_replica(&full.segments).unwrap().len(), 2);
+    reply(&store, &workers[0], &full, verdict(&full, &[0]), tomorrow);
     assert_eq!(status(&store, &id), "unavailable");
+}
+
+/// A manual import (no job to publish again): a 40-part MKV, its PAR2 index
+/// and one volume with 10 recovery blocks.
+fn manual_with_par2() -> String {
+    let file = |name: &str, parts: u32| NzbFile {
+        poster: "poster@mock.invalid".into(),
+        date: 1,
+        subject: format!("\"{name}\""),
+        groups: vec!["alt.binaries.test".into()],
+        segments: (1..=parts)
+            .map(|p| Segment {
+                number: p,
+                bytes: 64,
+                message_id: format!("{name}-{p}@mock.invalid"),
+            })
+            .collect(),
+    };
+    nzb_xml_for(vec![
+        file("video.mkv", 40),
+        file("video.par2", 1),
+        file("video.vol00+10.par2", 11),
+    ])
+}
+
+/// Runs the first round and every retry of the replication window, losing
+/// `lost` (absolute indices) each time; returns the status after 24 hours.
+async fn close_window_losing(lost: &[u32]) -> (Store, String, tempfile::TempDir, i64) {
+    let store = Store::open_in_memory(Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = 100_000;
+    let worker = register_worker(&store, t);
+    let id = store
+        .import_nzb(
+            &manual_with_par2(),
+            "manual_import",
+            None,
+            "probable",
+            dir.path(),
+            t,
+        )
+        .unwrap();
+    let mut f = fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t);
+    poll(&store, &worker, &f, 4, t + 3600);
+    plan_next(&store, dir.path(), t + 3600).await;
+    for hours in [1, 3, 6, 12, 24] {
+        let now = t + hours * 3600;
+        f.measured_at = now - 1;
+        poll(&store, &worker, &f, 4, now);
+        let a = lease(&store, &worker, now);
+        let segments = decode_replica(&a.segments).unwrap();
+        if hours > 1 {
+            assert_eq!(
+                segments.iter().map(|s| s.index).collect::<Vec<_>>(),
+                lost,
+                "retries only ask for what is still missing"
+            );
+        }
+        reply(&store, &worker, &a, verdict(&a, lost), now);
+        if hours < 24 {
+            assert_eq!(status(&store, &id), "incomplete");
+        }
+    }
+    (store, id, dir, t + 24 * 3600)
+}
+
+#[tokio::test]
+async fn a_manual_upload_repairable_with_par2_stays_published_after_the_window() {
+    let (store, id, dir, now) = close_window_losing(&[5, 6, 30]).await;
+    let s = &store
+        .nzb_replica_summaries(std::slice::from_ref(&id))
+        .unwrap()[&id];
+    assert_eq!(s.status, "verified");
+    assert_eq!(s.segments_present, s.segments_total - 3);
+    assert!(store.public_nzb_visible_at(&id, now).unwrap());
+
+    // Daily maintenance that only meets the known, repairable losses keeps it
+    // verified without planning a full round.
+    let worker = register_worker(&store, now);
+    let next = now + 86_400;
+    poll(
+        &store,
+        &worker,
+        &fp("bbbbbbbbbbbbbbbbbbbbbbbbbb", HIGHWINDS, true, next),
+        4,
+        next,
+    );
+    plan_next(&store, dir.path(), next).await;
+    let m = lease(&store, &worker, next);
+    let sampled: Vec<u32> = decode_replica(&m.segments)
+        .unwrap()
+        .iter()
+        .map(|s| s.index)
+        .filter(|i| [5, 6, 30].contains(i))
+        .collect();
+    reply(&store, &worker, &m, verdict(&m, &sampled), next);
+    assert_eq!(status(&store, &id), "verified");
+    assert!(store.next_replica_plans(next, 10).unwrap().is_empty());
+    assert!(store.public_nzb_visible_at(&id, next).unwrap());
+}
+
+#[tokio::test]
+async fn a_manual_upload_beyond_its_par2_becomes_unavailable_after_the_window() {
+    let lost: Vec<u32> = (0..10).map(|i| i * 4).collect();
+    let (store, id, _dir, now) = close_window_losing(&lost).await;
+    assert_eq!(status(&store, &id), "unavailable");
+    assert!(!store.public_nzb_visible_at(&id, now).unwrap());
+}
+
+#[tokio::test]
+async fn check_now_moves_a_waiting_retry_forward_and_never_restarts_a_running_round() {
+    use reborn_coordinator::store::CheckNow;
+    let store = Store::open_in_memory(Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = 100_000;
+    let worker = register_worker(&store, t);
+    let id = store
+        .import_nzb(
+            &manual_with_par2(),
+            "manual_import",
+            None,
+            "probable",
+            dir.path(),
+            t,
+        )
+        .unwrap();
+    let now = t + 3600;
+    poll(
+        &store,
+        &worker,
+        &fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, now),
+        4,
+        now,
+    );
+    // Planned but not yet handed out: clicking again changes nothing.
+    assert_eq!(
+        store.trigger_replica_check_now(&id, now).unwrap(),
+        CheckNow::Running
+    );
+    plan_next(&store, dir.path(), now).await;
+    let a = lease(&store, &worker, now);
+    assert_eq!(
+        store.trigger_replica_check_now(&id, now).unwrap(),
+        CheckNow::Running
+    );
+    reply(&store, &worker, &a, verdict(&a, &[5]), now);
+    assert_eq!(status(&store, &id), "incomplete");
+
+    // The retry of segment 5 waits until 3 hours; «check now» moves it to now.
+    let later = now + 60;
+    assert!(store.claim_replica(&worker, later).unwrap().is_none());
+    assert_eq!(
+        store.trigger_replica_check_now(&id, later).unwrap(),
+        CheckNow::Advanced
+    );
+    let retry = lease(&store, &worker, later);
+    let segments = decode_replica(&retry.segments).unwrap();
+    assert_eq!(
+        segments.iter().map(|s| s.index).collect::<Vec<_>>(),
+        vec![5]
+    );
+    assert_eq!(
+        store.trigger_replica_check_now(&id, later).unwrap(),
+        CheckNow::Running
+    );
+    reply(&store, &worker, &retry, verdict(&retry, &[]), later);
+    assert_eq!(status(&store, &id), "verified");
+
+    // A closed round starts a full one.
+    assert_eq!(
+        store.trigger_replica_check_now(&id, later).unwrap(),
+        CheckNow::Started
+    );
+    assert_eq!(status(&store, &id), "pending");
+    assert_eq!(
+        store.trigger_replica_check_now(&id, later).unwrap(),
+        CheckNow::Running
+    );
+    assert!(store.trigger_replica_check_now("nope", later).is_err());
 }
 
 #[tokio::test]

@@ -1679,12 +1679,15 @@ async fn check_nzb_now(
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let n = now();
-    let queued = st
+    let outcome = st
         .store
         .run(move |s| s.trigger_replica_check_now(&id, n))
         .await?;
     st.replica_wake.notify_one();
-    Ok(Json(serde_json::json!({ "queued": queued })))
+    let queued = u32::from(outcome != crate::store::CheckNow::Running);
+    Ok(Json(
+        serde_json::json!({ "queued": queued, "outcome": outcome }),
+    ))
 }
 
 // ───────────── open Newznab API ─────────────

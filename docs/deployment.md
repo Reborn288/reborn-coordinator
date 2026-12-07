@@ -70,6 +70,16 @@ Durante la actualización, la migración programa los NZB existentes para
 comprobarlos en Omicron. El coordinador necesita salida NNTP/NNTPS (puerto
 563 con TLS recomendado) si se configuran cuentas de respaldo.
 
+Los segmentos que faltan se reintentan a las 3, 6, 12 y 24 horas de la
+subida. Si al cerrar esa ventana siguen faltando, el coordinador estima con
+los nombres y tamaños del NZB si los volúmenes PAR2 de cada archivo los
+cubren (con margen). Si los cubren, el NZB queda verificado y publicado, y
+esas pérdidas se recuerdan. Si no los cubren, pasa a «No disponible» y, solo
+si viene de un trabajo, se vuelve a subir. Las subidas manuales y de
+indexador no se pueden volver a subir. Cuando el mantenimiento diario
+encuentra pérdidas nuevas, el NZB sigue publicado y se comprueba entero
+antes de decidir.
+
 ## Copias de seguridad
 
 Datos en el volumen `coordinator-data` (`/data`): `coordinator.db` (SQLite WAL)
