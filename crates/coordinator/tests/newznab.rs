@@ -1,5 +1,5 @@
 //! Open Newznab API (`GET /api`) over HTTP: search by TMDB id, season and
-//! episode, download, unverified entries hidden, and the per-IP limit.
+//! episode, download, unreviewed entries listed, and the per-IP limit.
 
 use reborn_coordinator::media::{Kind, MediaMeta};
 use reborn_coordinator::tmdb::{Fetched, TitleInfo, Wanted};
@@ -17,7 +17,8 @@ fn nzb(tag: &str) -> String {
     )
 }
 
-/// Publishes one NZB with its media; `confirm` makes it visible.
+/// Publishes one NZB with its media; `confirm` imports it as `probable`
+/// instead of `unverified` (both are public: there is no manual review).
 fn publish(
     s: &store::Store,
     dir: &std::path::Path,
@@ -74,7 +75,7 @@ async fn start() -> (Srv, Vec<String>) {
             4_000,
             true,
         ),
-        // not reviewed: never listed
+        // not reviewed: listed all the same
         publish(&st, &nzb_dir, "e", series(137, 2, 8, "HD"), 5_000, false),
     ];
     st.tmdb_save(
@@ -146,7 +147,7 @@ async fn open_newznab_api() {
         "t=tvsearch&tmdbid=137&season=2&ep=8&apikey=anything",
     )
     .await;
-    assert_eq!(count_items(&x), 1, "{x}");
+    assert_eq!(count_items(&x), 2, "{x}");
     assert!(
         x.contains("<title>W.I.T.C.H. (2004) S02E08 HD [spa,eng]</title>"),
         "{x}"
@@ -156,36 +157,36 @@ async fn open_newznab_api() {
         "{x}"
     );
     assert!(x.contains(&format!("{}/api?t=get&amp;id={}", s.base, ids[0])));
-    assert!(x.contains("total=\"1\""));
+    assert!(x.contains("total=\"2\""));
 
     // whole season, newest first; the whole show
     let (_, x) = get(&s.base, "t=tvsearch&tmdbid=137&season=S02").await;
-    assert_eq!(count_items(&x), 2);
+    assert_eq!(count_items(&x), 3);
     assert!(x.find(&ids[1]).unwrap() < x.find(&ids[0]).unwrap());
     let (_, x) = get(&s.base, "t=tvsearch&tmdbid=137").await;
-    assert_eq!(count_items(&x), 3);
+    assert_eq!(count_items(&x), 4);
 
     // category filter (HD = 5040 holds HD and 1080p)
     let (_, x) = get(&s.base, "t=tvsearch&tmdbid=137&cat=5040").await;
-    assert_eq!(count_items(&x), 2);
+    assert_eq!(count_items(&x), 3);
 
     // films, by id; by title (series only have one)
     let (_, x) = get(&s.base, "t=movie&tmdbid=603").await;
     assert_eq!(count_items(&x), 1);
     assert!(x.contains("<newznab:attr name=\"category\" value=\"2045\"/>"));
     let (_, x) = get(&s.base, "t=search&q=w.i.t.c").await;
-    assert_eq!(count_items(&x), 3);
+    assert_eq!(count_items(&x), 4);
 
     // ids we do not index return nothing rather than everything
     let (_, x) = get(&s.base, "t=movie&imdbid=tt0133093").await;
     assert_eq!(count_items(&x), 0);
 
-    // latest, paginated; the unverified NZB is never listed
+    // latest, paginated; the unreviewed NZB is listed too
     let (_, x) = get(&s.base, "t=search&limit=2&offset=1").await;
     assert_eq!(count_items(&x), 2);
-    assert!(x.contains("offset=\"1\" total=\"4\""));
+    assert!(x.contains("offset=\"1\" total=\"5\""));
     let (_, x) = get(&s.base, "t=search").await;
-    assert!(!x.contains(&ids[4]));
+    assert!(x.contains(&ids[4]));
 
     // download
     reborn_core::tls::install_default_provider();
@@ -247,9 +248,9 @@ async fn public_catalog_lists() {
         (
             &137.into(),
             &"W.I.T.C.H.".into(),
-            &3.into(),
-            &1.into(),
-            &3.into()
+            &2.into(),
+            &8.into(),
+            &4.into()
         )
     );
     assert_eq!(e["release_date"], "2004-12-18");

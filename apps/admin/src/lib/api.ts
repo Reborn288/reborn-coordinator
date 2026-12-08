@@ -86,7 +86,6 @@ export const api = {
     if (f.replica) q.set("replica", f.replica);
     return req<{ files: CatalogRow[]; total: number }>("GET", `/catalog/titles?${q}`);
   },
-  review: (id: number, confirm: boolean, sha256?: string) => req("POST", `/catalog/${id}/review`, { confirm, sha256 }),
   reidentifyCatalog: (id: number) => req<{ updated: boolean }>("POST", `/catalog/${id}/reidentify`),
   catalogEvents: (catalogFileId?: number, limit = 50) => {
     const q = new URLSearchParams({ limit: String(limit) });

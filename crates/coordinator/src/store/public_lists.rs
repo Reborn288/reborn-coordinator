@@ -107,7 +107,6 @@ impl Store {
                 FROM catalog_files c
                 JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
                 WHERE c.kind = ?1 AND c.tmdb_id IS NOT NULL
-                  AND c.confidence <> 'unverified'
                   AND COALESCE(c.match_status, 'confirmed') = 'confirmed'
                 GROUP BY c.tmdb_id, c.season, c.episode, c.nzb_id
              ),
@@ -502,5 +501,44 @@ mod tests {
         aired(&s, 137, 1, 1, "2004-01-01");
         assert!(s.tmdb_wanted(NOW + 86_400, 10).unwrap().is_empty());
         assert_eq!(ids(&s, ListKind::New, Kind::Movie), [(603, None, None)]);
+    }
+
+    #[test]
+    fn unreviewed_uploads_are_public() {
+        let s = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let id = s
+            .import_nzb(
+                &nzb("u"),
+                "manual_import",
+                None,
+                "unverified",
+                dir.path(),
+                1_000,
+            )
+            .unwrap();
+        let row = s
+            .catalog_in(None, None, None, 1000)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.nzb_id == id)
+            .unwrap();
+        s.set_catalog_meta(row.id, movie(603, "1080p")).unwrap();
+        title(&s, Kind::Movie, 603, "Matrix", Some("1999-03-31"));
+        let search = |s: &Store| {
+            s.public_search(
+                &crate::store::PublicQuery {
+                    limit: 10,
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .unwrap()
+            .1
+        };
+
+        // no manual review: usable NZBs are listed and searchable as they are
+        assert_eq!(ids(&s, ListKind::Recent, Kind::Movie), [(603, None, None)]);
+        assert_eq!(search(&s), 1);
     }
 }

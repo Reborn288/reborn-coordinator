@@ -1,12 +1,12 @@
 import type { TFunction } from "i18next";
-import { ChevronLeft, ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, ShieldCheck, Trash, Check, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, ShieldCheck, Trash } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ExternalNzbQueue from "../components/ExternalNzbQueue";
 import { KindTabs, MetaChips, MetaEditor, type KindTab } from "../components/Media";
 import { Button, Card, Chip, Drawer, EmptyState, Input, LinkButton, Notice, Poster, Select, Spinner, Status, cn, formatBytes, type Tone } from "../components/ui";
 import { api, type CatalogEvent, type CheckNowOutcome, type CatalogRow, type Kind, type NzbReplicaSummary, type ReplicaSummaryStatus, type TmdbView } from "../lib/api";
-import { ago, pad2, stateTone, tmdbUrl } from "../lib/format";
+import { ago, pad2, tmdbUrl } from "../lib/format";
 
 /** One card: every file of a film, or every episode file of a series. */
 interface Group {
@@ -18,13 +18,10 @@ interface Group {
   rows: CatalogRow[];
   size: number;
   latest: number;
-  /** Worst confidence among its files. */
-  confidence: string;
   /** Worst replica verification status among its files. */
   replicaStatus: ReplicaSummaryStatus;
 }
 
-const CONF_ORDER = ["unverified", "probable", "confirmed"];
 const REPLICA_ORDER: ReplicaSummaryStatus[] = ["unavailable", "incomplete", "pending", "unchecked", "verified"];
 
 function replicaTone(status: string): Tone {
@@ -55,14 +52,13 @@ function groupRows(rows: CatalogRow[]): Group[] {
     let g = map.get(key);
     const rs: ReplicaSummaryStatus = r.replica?.status ?? "unchecked";
     if (!g) {
-      g = { key, kind: r.kind, tmdbId: r.tmdb_id, title: "", tmdb: null, rows: [], size: 0, latest: 0, confidence: "confirmed", replicaStatus: rs };
+      g = { key, kind: r.kind, tmdbId: r.tmdb_id, title: "", tmdb: null, rows: [], size: 0, latest: 0, replicaStatus: rs };
       map.set(key, g);
     }
     g.rows.push(r);
     g.size += r.size;
     g.latest = Math.max(g.latest, r.published_at);
     if (!g.tmdb?.title && r.tmdb) g.tmdb = r.tmdb;
-    if (CONF_ORDER.indexOf(r.confidence) < CONF_ORDER.indexOf(g.confidence)) g.confidence = r.confidence;
     if (REPLICA_ORDER.indexOf(rs) < REPLICA_ORDER.indexOf(g.replicaStatus)) g.replicaStatus = rs;
   }
   for (const g of map.values()) {
@@ -90,10 +86,6 @@ function seasonsOf(g: Group): Map<number, Map<number, CatalogRow[]>> {
   return new Map([...seasons.entries()].sort((a, b) => a[0] - b[0]).map(([s, eps]) => [s, new Map([...eps.entries()].sort((a, b) => a[0] - b[0]))]));
 }
 
-function confTone(c: string): Tone {
-  return stateTone(c);
-}
-
 function GroupCard({ g, onOpen }: { g: Group; onOpen: () => void }) {
   const { t } = useTranslation();
   const series = g.kind === "series";
@@ -103,11 +95,6 @@ function GroupCard({ g, onOpen }: { g: Group; onOpen: () => void }) {
     <button type="button" onClick={onOpen} className="group flex min-w-0 flex-col self-start text-left outline-none">
       <div className="relative">
         <Poster src={g.tmdb?.poster} title={g.title} kind={g.kind} className="w-full shadow-sm ring-1 ring-line transition group-hover:-translate-y-0.5 group-hover:shadow-lg group-focus-visible:ring-2 group-focus-visible:ring-accent" />
-        {g.confidence !== "confirmed" && (
-          <span className="absolute top-2 left-2">
-            <Status tone={confTone(g.confidence)}>{t(`states.${g.confidence}`)}</Status>
-          </span>
-        )}
         {g.replicaStatus !== "unchecked" && (
           <span className="absolute right-2 bottom-2">
             <Status tone={replicaTone(g.replicaStatus)}>
@@ -226,7 +213,6 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
                 {t(`catalog.matchStatus.${r.match_status}`, r.match_status)}
               </Status>
             )}
-            <Status tone={confTone(r.confidence)}>{t(`states.${r.confidence}`)}</Status>
             {warnings.map((w) => (
               <Status key={w} tone={w === "latino_audio" ? "info" : "warn"}>
                 {t(`catalog.warn.${w}`, w)}
@@ -297,23 +283,6 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
         <LinkButton href={api.nzbUrl(r.nzb_id)} variant="primary">
           <Download size={14} /> {t("catalog.download")}
         </LinkButton>
-        {r.confidence !== "confirmed" && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              const sha = prompt(t("catalog.shaPrompt"))?.trim();
-              if (sha) run(() => api.review(r.id, true, sha));
-            }}
-          >
-            <Check size={14} /> {t("catalog.confirm")}
-          </Button>
-        )}
-        {r.confidence === "probable" && (
-          <Button size="sm" variant="ghost" onClick={() => run(() => api.review(r.id, false))}>
-            <X size={14} /> {t("catalog.reject")}
-          </Button>
-        )}
         <Button size="sm" variant="ghost" onClick={() => setEditing(!editing)}>
           <Pencil size={14} /> {t("catalog.editMeta")}
         </Button>
