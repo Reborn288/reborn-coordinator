@@ -475,7 +475,7 @@ mod tmdb;
 mod uploaders;
 pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
-pub use public_catalog::{PublicItem, PublicQuery, hdr_label};
+pub use public_catalog::{MediaAttrs, PublicItem, PublicQuery, hdr_label, media_attrs};
 pub use public_lists::{
     GRAB_RETENTION_DAYS, ListEntry, ListKind, ListQuery, POPULAR_DAYS, day_of as public_day,
 };
