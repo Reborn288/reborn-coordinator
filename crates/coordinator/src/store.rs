@@ -963,6 +963,42 @@ fn saturating_i64(v: u64) -> i64 {
 }
 
 /// Columns read by [`catalog_row`], in order.
+/// Bounded copy of worker-sent text.
+fn clip_str(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+/// Worker-sent media details, bounded before they are stored.
+fn sanitize_media_info(m: &reborn_protocol::FileMediaInfo) -> reborn_protocol::FileMediaInfo {
+    reborn_protocol::FileMediaInfo {
+        width: m.width.clamp(0, 65535),
+        height: m.height.clamp(0, 65535),
+        video_codec: clip_str(&m.video_codec, 64),
+        hdr_format: clip_str(&m.hdr_format, 64),
+        audio: m
+            .audio
+            .iter()
+            .take(32)
+            .map(|a| reborn_protocol::AudioStreamInfo {
+                codec: clip_str(&a.codec, 64),
+                channels: a.channels.clamp(0, 64),
+                language: clip_str(&a.language, 32),
+            })
+            .collect(),
+        subtitles: m
+            .subtitles
+            .iter()
+            .take(64)
+            .map(|s| reborn_protocol::SubtitleStreamInfo {
+                language: clip_str(&s.language, 32),
+                forced: s.forced,
+            })
+            .collect(),
+        duration_secs: m.duration_secs.filter(|&d| d <= 864_000),
+        container_title: clip_str(&m.container_title, 512),
+        container_ext: clip_str(&m.container_ext, 16),
+    }
+}
+
 pub(crate) const CATALOG_COLUMNS: &str = "id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
                 kind, tmdb_id, season, episode, quality, audio,
                 normalized_name, media_info_json, duration_secs, match_source, match_status, warnings_json";
@@ -3082,7 +3118,35 @@ impl Store {
             let manifest = serde_json::to_string(&(&req.manifest, &req.metadata, req.confidence))
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
             tx.execute("INSERT INTO local_publications(worker_id,job_id,nzb_id,manifest_json,title,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![worker_id,req.manifest.job_id,id,manifest,req.title,req.manifest.created_at])?;
+            // what the uploader confirmed: quality and audio languages
+            let quality = req
+                .metadata
+                .as_ref()
+                .and_then(|m| m.quality.as_deref())
+                .map(|q| clip_str(q.trim(), 32))
+                .filter(|q| !q.is_empty());
+            let audio = req
+                .metadata
+                .as_ref()
+                .map(|m| {
+                    m.audio_languages
+                        .iter()
+                        .take(16)
+                        .map(|l| clip_str(l.trim(), 8).to_ascii_lowercase())
+                        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|a| !a.is_empty());
             for f in &req.manifest.files {
+                let safe_media = f.media_info.as_ref().map(sanitize_media_info);
+                let media_json = safe_media
+                    .as_ref()
+                    .and_then(|m| serde_json::to_string(m).ok());
+                let duration_secs = safe_media
+                    .as_ref()
+                    .and_then(|m| m.duration_secs)
+                    .map(|d| d as i64);
                 let (kind, tmdb, season, episode) = req
                     .metadata
                     .as_ref()
@@ -3098,7 +3162,7 @@ impl Store {
                         )
                     })
                     .unwrap_or((None, None, None, None));
-                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status) VALUES(NULL,?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified')",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok()])?;
+                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs) VALUES(NULL,?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok(),quality,audio,media_json,duration_secs])?;
             }
             tx.commit()?;
             Ok(true)
@@ -3218,41 +3282,6 @@ impl Store {
                 })
                 .optional()?
                 .flatten();
-            fn clip_str(s: &str, max_chars: usize) -> String {
-                s.chars().take(max_chars).collect()
-            }
-            fn sanitize_media_info(
-                m: &reborn_protocol::FileMediaInfo,
-            ) -> reborn_protocol::FileMediaInfo {
-                reborn_protocol::FileMediaInfo {
-                    width: m.width.clamp(0, 65535),
-                    height: m.height.clamp(0, 65535),
-                    video_codec: clip_str(&m.video_codec, 64),
-                    hdr_format: clip_str(&m.hdr_format, 64),
-                    audio: m
-                        .audio
-                        .iter()
-                        .take(32)
-                        .map(|a| reborn_protocol::AudioStreamInfo {
-                            codec: clip_str(&a.codec, 64),
-                            channels: a.channels.clamp(0, 64),
-                            language: clip_str(&a.language, 32),
-                        })
-                        .collect(),
-                    subtitles: m
-                        .subtitles
-                        .iter()
-                        .take(64)
-                        .map(|s| reborn_protocol::SubtitleStreamInfo {
-                            language: clip_str(&s.language, 32),
-                            forced: s.forced,
-                        })
-                        .collect(),
-                    duration_secs: m.duration_secs.filter(|&d| d <= 864_000),
-                    container_title: clip_str(&m.container_title, 512),
-                    container_ext: clip_str(&m.container_ext, 16),
-                }
-            }
             for f in &req.files {
                 let safe_media = f.media_info.as_ref().map(sanitize_media_info);
                 let safe_path: Vec<String> = f
@@ -4129,11 +4158,11 @@ mod local_publication_tests {
     fn request(job_id: &str) -> reborn_protocol::LocalPublicationRequest {
         reborn_protocol::LocalPublicationRequest {
             title: "Local title".into(),
-            metadata: Some(reborn_protocol::LocalMediaMetadata { kind: reborn_protocol::LocalMediaKind::Movie, tmdb_id: Some(42), tvdb_id: None, season: None, episodes: vec![] }),
+            metadata: Some(reborn_protocol::LocalMediaMetadata { kind: reborn_protocol::LocalMediaKind::Movie, tmdb_id: Some(42), tvdb_id: None, season: None, episodes: vec![], audio_languages: vec![], quality: None }),
             nzb_xml: "<nzb><file subject=\"&quot;movie.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m@example.test</segment></segments></file></nzb>".into(),
             manifest: reborn_protocol::LocalPublicationManifest {
                 format: "reborn-manifest/1".into(), job_id: job_id.into(), created_at: 100,
-                files: vec![reborn_protocol::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec!["source".into(), "Movie.mkv".into()], size: 10, sha256: "a".repeat(64), sample_hash: Some("b".repeat(64)) }],
+                files: vec![reborn_protocol::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec!["source".into(), "Movie.mkv".into()], size: 10, sha256: "a".repeat(64), sample_hash: Some("b".repeat(64)), media_info: None }],
             },
             confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
         }
@@ -4194,6 +4223,39 @@ mod local_publication_tests {
             (publications, files, confidence.as_str(), state.as_str()),
             (1, 1, "unverified", "complete")
         );
+    }
+
+    /// What the uploader confirmed (languages, quality) and what the worker
+    /// read from the file are stored with the entry.
+    #[test]
+    fn local_publication_keeps_reported_media() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request("media-job");
+        let meta = req.metadata.as_mut().unwrap();
+        meta.audio_languages = vec!["SPA".into(), "eng".into(), "x;y".into()];
+        meta.quality = Some("4k".into());
+        req.manifest.files[0].media_info = Some(reborn_protocol::FileMediaInfo {
+            width: 3840,
+            height: 2160,
+            video_codec: "h265".into(),
+            hdr_format: "HDR10".into(),
+            audio: vec![reborn_protocol::AudioStreamInfo {
+                codec: "EAC3".into(),
+                channels: 6,
+                language: "spa".into(),
+            }],
+            subtitles: vec![],
+            duration_secs: Some(5400),
+            container_title: String::new(),
+            container_ext: "mkv".into(),
+        });
+        store.publish_local(&worker, &req, dir.path(), 101).unwrap();
+        let row = &store.catalog(None, None, 10).unwrap()[0];
+        assert_eq!(row.audio.as_deref(), Some("spa,eng"));
+        assert_eq!(row.quality.as_deref(), Some("4k"));
+        assert_eq!(row.duration_secs, Some(5400));
+        assert_eq!(row.media_info.as_ref().map(|m| m.width), Some(3840));
     }
 
     #[test]

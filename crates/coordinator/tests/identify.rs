@@ -411,6 +411,9 @@ async fn local_upload_gets_languages_from_its_name() {
             tvdb_id: None,
             season: None,
             episodes: vec![],
+            // an older worker: nothing but the file name
+            audio_languages: vec![],
+            quality: None,
         }),
         nzb_xml: nzb_xml("local", "movie.mkv"),
         manifest: reborn_protocol::LocalPublicationManifest {
@@ -424,6 +427,7 @@ async fn local_upload_gets_languages_from_its_name() {
                 size: 10,
                 sha256: "a".repeat(64),
                 sample_hash: None,
+                media_info: None,
             }],
         },
         confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
