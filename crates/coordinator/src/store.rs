@@ -461,6 +461,12 @@ UPDATE catalog_files SET normalized_name = NULL
  WHERE provenance = 'local_generated' AND match_status = 'confirmed'
    AND (audio IS NULL OR audio = '' OR quality IS NULL OR quality = '');
 "#,
+    // Languages read from the file name of local uploads without stream
+    // information missed many (Hungarian, Polish…): read them again.
+    r#"
+UPDATE catalog_files SET normalized_name = NULL, audio = NULL
+ WHERE match_source = 'local' AND media_info_json IS NULL;
+"#,
 ];
 
 mod catalog_titles;

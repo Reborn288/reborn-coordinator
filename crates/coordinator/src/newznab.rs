@@ -256,18 +256,27 @@ pub fn display_title(i: &PublicItem) -> String {
 /// catalogue's `esp` shown as the ISO 639-2 code `spa`. The stored value is
 /// left as entered.
 fn audio_langs(audio: Option<&str>) -> Option<String> {
-    let langs: Vec<&str> = audio?
-        .split(',')
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            if l.eq_ignore_ascii_case("esp") {
-                "spa"
-            } else {
-                l
-            }
-        })
-        .collect();
+    // Only ISO 639-2 codes: house aliases mapped, codec names and other
+    // non-language tokens dropped.
+    const NOT_LANGUAGES: &[&str] = &[
+        "aac", "dts", "pcm", "und", "mis", "mul", "zxx", "iii", "sub", "srt",
+    ];
+    let mut langs: Vec<String> = Vec::new();
+    for raw in audio?.split(',') {
+        let l = raw.trim().to_ascii_lowercase();
+        let l = match l.as_str() {
+            "esp" | "eesp" | "lat" => "spa".to_string(),
+            "val" => "cat".to_string(),
+            _ => l,
+        };
+        if l.len() != 3 || !l.bytes().all(|b| b.is_ascii_lowercase()) {
+            continue;
+        }
+        if NOT_LANGUAGES.contains(&l.as_str()) || langs.contains(&l) {
+            continue;
+        }
+        langs.push(l);
+    }
     (!langs.is_empty()).then(|| langs.join(","))
 }
 
@@ -584,6 +593,10 @@ mod tests {
             Some("spa,eng")
         );
         assert_eq!(audio_langs(Some("spa")).as_deref(), Some("spa"));
+        assert_eq!(
+            audio_langs(Some("esp,lat,eesp,val,aac,mpeg audio,eac3,pcm,iii,hun")).as_deref(),
+            Some("spa,cat,hun")
+        );
         assert_eq!(audio_langs(Some(" , ")), None);
         assert_eq!(audio_langs(None), None);
     }
