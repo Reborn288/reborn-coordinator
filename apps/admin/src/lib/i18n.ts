@@ -77,7 +77,7 @@ const es = {
   catalog: {
     searchTitle: "Buscar título, archivo o SHA-256", count: "{{count}} títulos", files_one: "{{count}} archivo", files_other: "{{count}} archivos", episodes_one: "{{count}} episodio", episodes_other: "{{count}} episodios", seasons_one: "{{count}} temporada", seasons_other: "{{count}} temporadas", season: "Temporada {{n}}", unidentified: "Sin identificar", noOverview: "Sin sinopsis.", onTmdb: "Ver en TMDB", filesTitle: "Archivos", tools: "Herramientas", anyConfidence: "Cualquier confianza", published: "Publicado {{when}}", uploadedBy: "subido por {{who}}", invite: "invitación «{{label}}»", editMeta: "Editar datos",
     search: "Buscar por nombre o SHA-256", confidence: "Confianza", name: "Nombre", size: "Tamaño", origin: "Procedencia",
-    download: "Descargar NZB", confirm: "Confirmar", reject: "Descartar", importNzb: "Importar NZB", shaPrompt: "SHA-256 verificado del contenido:",
+    download: "Descargar NZB", importNzb: "Importar NZB",
     reidentify: "Re-identificar", history: "Registro", historyEmpty: "Sin eventos registrados todavía.", originalLabel: "Original",
     warn: { duration_mismatch: "Duración no coincide", audio_mismatch: "Audio no coincide", latino_audio: "Audio latino", tmdb_not_found: "ID TMDB no encontrado", episode_unknown: "Episodio sin detectar" },
     matchStatus: { needs_review: "Revisar identificación", unidentified: "Sin identificar", skipped: "Omitido" },
@@ -203,7 +203,7 @@ const en: typeof es = {
   catalog: {
     searchTitle: "Search title, file or SHA-256", count: "{{count}} titles", files_one: "{{count}} file", files_other: "{{count}} files", episodes_one: "{{count}} episode", episodes_other: "{{count}} episodes", seasons_one: "{{count}} season", seasons_other: "{{count}} seasons", season: "Season {{n}}", unidentified: "Unidentified", noOverview: "No synopsis.", onTmdb: "View on TMDB", filesTitle: "Files", tools: "Tools", anyConfidence: "Any confidence", published: "Published {{when}}", uploadedBy: "uploaded by {{who}}", invite: "invite “{{label}}”", editMeta: "Edit data",
     search: "Search by name or SHA-256", confidence: "Confidence", name: "Name", size: "Size", origin: "Origin",
-    download: "Download NZB", confirm: "Confirm", reject: "Reject", importNzb: "Import NZB", shaPrompt: "Verified SHA-256 of the content:",
+    download: "Download NZB", importNzb: "Import NZB",
     reidentify: "Re-identify", history: "Audit log", historyEmpty: "No events recorded yet.", originalLabel: "Original",
     warn: { duration_mismatch: "Duration mismatch", audio_mismatch: "Audio mismatch", latino_audio: "Latin Spanish audio", tmdb_not_found: "TMDB ID not found", episode_unknown: "Unknown episode" },
     matchStatus: { needs_review: "Needs review", unidentified: "Unidentified", skipped: "Skipped" },

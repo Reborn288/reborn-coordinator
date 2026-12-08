@@ -3592,38 +3592,6 @@ impl Store {
         Ok(id)
     }
 
-    /// Manual review result for a catalog entry. Confirming requires the
-    /// SHA-256 established by the reviewer's verification.
-    pub fn review_catalog(
-        &self,
-        id: i64,
-        confirm: bool,
-        sha256: Option<&str>,
-        now: i64,
-    ) -> Result<(), StoreError> {
-        let n = if confirm {
-            let sha = sha256
-                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| {
-                    StoreError::Invalid("a verified sha256 is required to confirm".into())
-                })?;
-            self.conn.lock().unwrap().execute(
-                "UPDATE catalog_files SET confidence = 'confirmed', sha256 = ?2, last_verified_at = ?3 WHERE id = ?1",
-                params![id, sha.to_ascii_lowercase(), now],
-            )?
-        } else {
-            self.conn.lock().unwrap().execute(
-                "UPDATE catalog_files SET confidence = 'unverified', last_verified_at = ?2 WHERE id = ?1",
-                params![id, now],
-            )?
-        };
-        if n == 0 {
-            Err(StoreError::NotFound)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Removes a catalog entry (e.g. a bad upload). When it was the last entry
     /// of its NZB, the NZB record goes too and the jobs that pointed to it are
     /// marked failed so they can be retried. Returns the id of the removed NZB,

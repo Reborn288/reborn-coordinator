@@ -1304,24 +1304,6 @@ async fn import_candidate(
 }
 
 #[derive(Deserialize)]
-struct Review {
-    confirm: bool,
-    sha256: Option<String>,
-}
-
-async fn review(
-    State(st): State<Shared>,
-    Path(id): Path<i64>,
-    Json(r): Json<Review>,
-) -> ApiResult<StatusCode> {
-    let n = now();
-    st.store
-        .run(move |s| s.review_catalog(id, r.confirm, r.sha256.as_deref(), n))
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
 struct CatalogEventsQuery {
     catalog_file_id: Option<i64>,
     limit: Option<i64>,
@@ -2022,7 +2004,6 @@ pub fn router(state: Shared) -> Router {
         .route("/search", get(search))
         .route("/search/import", post(import_candidate))
         .route("/catalog/{id}", delete(delete_catalog))
-        .route("/catalog/{id}/review", post(review))
         .route("/catalog/{id}/meta", post(set_catalog_meta))
         .route("/catalog/{id}/reidentify", post(reidentify_catalog))
         .route("/export", get(export))
