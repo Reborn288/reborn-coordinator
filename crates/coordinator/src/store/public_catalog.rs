@@ -57,7 +57,12 @@ pub fn hdr_label(media_info_json: Option<&str>, name: Option<&str>) -> Option<St
     if has("dv") || has("dovi") || text.contains("dolby vision") {
         out.push("DV");
     }
-    if has("hdr10+") || has("hdr10plus") || text.contains("hdr10 plus") || text.contains("hdr10+") {
+    if has("hdr10+")
+        || has("hdr10plus")
+        || text.contains("hdr10 plus")
+        || text.contains("hdr10+")
+        || text.contains("2094")
+    {
         out.push("HDR10+");
     } else if has("hdr10") || text.contains("smpte st 2086") {
         out.push("HDR10");
