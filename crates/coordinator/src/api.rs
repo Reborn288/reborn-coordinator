@@ -2128,7 +2128,7 @@ mod local_publication_endpoint_tests {
             title: "Local title".into(), metadata: None,
             nzb_xml: "<nzb><file subject=\"&quot;movie.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m@example.test</segment></segments></file></nzb>".into(),
             manifest: proto::LocalPublicationManifest { format: "reborn-manifest/1".into(), job_id: "local-job".into(), created_at: 10,
-                files: vec![proto::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec!["source".into()], size: 10, sha256: "a".repeat(64), sample_hash: Some("b".repeat(64)) }] },
+                files: vec![proto::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec!["source".into()], size: 10, sha256: "a".repeat(64), sample_hash: Some("b".repeat(64)), media_info: None }] },
             confidence: proto::LocalPublicationConfidence::Unverified,
         };
         let mut req = Request::builder()
@@ -2193,7 +2193,7 @@ mod local_publication_endpoint_tests {
             title: "Local title".into(), metadata: None,
             nzb_xml: "<nzb><file subject=\"&quot;movie.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">m@example.test</segment></segments></file></nzb>".into(),
             manifest: proto::LocalPublicationManifest { format: "reborn-manifest/1".into(), job_id: "who-job".into(), created_at: 10,
-                files: vec![proto::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec![], size: 10, sha256: "a".repeat(64), sample_hash: None }] },
+                files: vec![proto::LocalPublicationFile { publish_name: "movie.mkv".into(), original_name: "Movie.mkv".into(), path: vec![], size: 10, sha256: "a".repeat(64), sample_hash: None, media_info: None }] },
             confidence: proto::LocalPublicationConfidence::Unverified,
         };
         store

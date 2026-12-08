@@ -243,6 +243,9 @@ pub fn display_title(i: &PublicItem) -> String {
     if let Some(q) = i.quality.as_deref().filter(|q| !q.is_empty()) {
         let _ = write!(t, " {q}");
     }
+    if let Some(h) = i.hdr.as_deref() {
+        let _ = write!(t, " {h}");
+    }
     if let Some(langs) = audio_langs(i.audio.as_deref()) {
         let _ = write!(t, " [{langs}]");
     }
@@ -389,6 +392,15 @@ pub fn results_xml(base: &str, items: &[PublicItem], offset: i64, total: i64) ->
         if let Some(q) = i.quality.as_deref().filter(|q| !q.trim().is_empty()) {
             attr("resolution", q);
         }
+        if let Some(v) = &i.video {
+            attr("video", v);
+        }
+        if let Some(a) = &i.audio_codecs {
+            attr("audio", a);
+        }
+        if let Some(s) = &i.subs {
+            attr("subs", s);
+        }
         attr("files", "1");
         attr("grabs", "0");
         x.push_str("</item>\n");
@@ -422,7 +434,65 @@ mod tests {
             title: Some("W.I.T.C.H. & co".into()),
             year: Some(2004),
             episode_name: Some("A <b> name".into()),
+            hdr: None,
+            video: None,
+            audio_codecs: None,
+            subs: None,
         }
+    }
+
+    #[test]
+    fn media_attrs_from_info_or_name() {
+        use crate::store::media_attrs;
+        // an old upload: only the name
+        let name = "Regreso al futuro (1985) [tmdbid=105] 4k HDR10 HDR10+ [spa, eng] [Atmos, DTSHD-MA, AC3] [8ch, 6ch] (h265) (80,86 G).mkv";
+        let m = media_attrs(None, Some(name));
+        assert_eq!(m.hdr.as_deref(), Some("HDR10+"));
+        assert_eq!(m.video.as_deref(), Some("h265"));
+        assert_eq!(m.audio_codecs.as_deref(), Some("Atmos,DTSHD-MA,AC3"));
+        assert_eq!(m.subs, None);
+        // reported details win, and bring the subtitles
+        let json = r#"{"width":3840,"height":2160,"video_codec":"h265","hdr_format":"HDR10+","audio":[{"codec":"TrueHD","channels":8,"language":"spa"},{"codec":"AC3","channels":6,"language":"eng"}],"subtitles":[{"language":"spa","forced":true},{"language":"eng","forced":false},{"language":"und","forced":false}]}"#;
+        let m = media_attrs(Some(json), Some(name));
+        assert_eq!(m.audio_codecs.as_deref(), Some("TrueHD,AC3"));
+        assert_eq!(m.subs.as_deref(), Some("spa,eng"));
+        let mut i = item();
+        i.video = m.video;
+        i.audio_codecs = m.audio_codecs;
+        i.subs = m.subs;
+        let x = results_xml("http://h", &[i], 0, 1);
+        assert!(x.contains(r#"name="video" value="h265""#), "{x}");
+        assert!(x.contains(r#"name="audio" value="TrueHD,AC3""#), "{x}");
+        assert!(x.contains(r#"name="subs" value="spa,eng""#), "{x}");
+    }
+
+    #[test]
+    fn hdr_from_headers_or_name() {
+        use crate::store::hdr_label;
+        let name = "Regreso al futuro (1985) [tmdbid=105] 4k HDR10 HDR10+ [spa, eng] (h265).mkv";
+        assert_eq!(hdr_label(None, Some(name)).as_deref(), Some("HDR10+"));
+        assert_eq!(
+            hdr_label(None, Some("Dune.2021.2160p.DV.HDR10.mkv")).as_deref(),
+            Some("DV HDR10")
+        );
+        assert_eq!(hdr_label(None, Some("Alien (1979) 1080p [spa].mkv")), None);
+        // the headers win over the name
+        let json = r#"{"width":3840,"height":2160,"video_codec":"h265","hdr_format":"Dolby Vision, HDR10+"}"#;
+        assert_eq!(
+            hdr_label(Some(json), Some(name)).as_deref(),
+            Some("DV HDR10+")
+        );
+        let json = r#"{"width":3840,"height":2160,"video_codec":"h265","hdr_format":"SMPTE ST 2094 App 4"}"#;
+        assert_eq!(hdr_label(Some(json), None).as_deref(), Some("HDR10+"));
+        // and HDR shows in the title after the quality
+        let mut i = item();
+        i.quality = Some("2160p".into());
+        i.hdr = Some("HDR10+".into());
+        assert!(
+            display_title(&i).contains("2160p HDR10+ ["),
+            "{}",
+            display_title(&i)
+        );
     }
 
     #[test]

@@ -377,3 +377,75 @@ async fn identifies_normalizes_rescues_random_mkv_and_logs_audit_events() {
         .expect("reidentify");
     assert!(updated);
 }
+
+/// A worker upload («Subir») arrives with only its file name: identification
+/// stores the quality and audio languages read from it, so the public API
+/// can publish them.
+#[tokio::test]
+async fn local_upload_gets_languages_from_its_name() {
+    let base = start_mock_tmdb().await;
+    let client = TmdbClient::new(TmdbEndpoint {
+        api_base: base,
+        language: "es-ES".into(),
+        policy: NetPolicy::LOCAL_TESTING,
+        min_interval: Duration::ZERO,
+        retry_delays: vec![Duration::ZERO],
+        idle: Duration::from_secs(1),
+    })
+    .expect("client");
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = Store::open(&dir.path().join("coord.db"), QueueSettings::default()).expect("open");
+    store
+        .set_setting(KEY_API_KEY, Some("0123456789abcdef0123456789abcdef"))
+        .expect("set key");
+    let tok = store.create_enrollment_token("t", 3600, T0).expect("tok");
+    let (worker_id, _) = store
+        .register_worker(&tok, "worker-1", "linux", "0.1.22", T0)
+        .expect("worker");
+    let name = "Origen (2010) [tmdbid=27205] 1080p [spa] [AAC] [2ch] (h264).mkv";
+    let req = reborn_protocol::LocalPublicationRequest {
+        title: "Origen".into(),
+        metadata: Some(reborn_protocol::LocalMediaMetadata {
+            kind: reborn_protocol::LocalMediaKind::Movie,
+            tmdb_id: Some(27205),
+            tvdb_id: None,
+            season: None,
+            episodes: vec![],
+            // an older worker: nothing but the file name
+            audio_languages: vec![],
+            quality: None,
+        }),
+        nzb_xml: nzb_xml("local", "movie.mkv"),
+        manifest: reborn_protocol::LocalPublicationManifest {
+            format: "reborn-manifest/1".into(),
+            job_id: "local-job".into(),
+            created_at: T0,
+            files: vec![reborn_protocol::LocalPublicationFile {
+                publish_name: "movie.mkv".into(),
+                original_name: name.into(),
+                path: vec!["source".into()],
+                size: 10,
+                sha256: "a".repeat(64),
+                sample_hash: None,
+                media_info: None,
+            }],
+        },
+        confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
+    };
+    store
+        .publish_local(&worker_id, &req, &dir.path().join("nzbs"), T0)
+        .expect("publish");
+    let before = &store.catalog(None, None, 10).expect("catalog")[0];
+    assert_eq!(
+        (before.quality.as_deref(), before.audio.as_deref()),
+        (None, None)
+    );
+
+    identify_and_normalize_pending(&store, &client, 10)
+        .await
+        .expect("identify");
+    let row = &store.catalog(None, None, 10).expect("catalog")[0];
+    assert_eq!(row.match_status, "confirmed");
+    assert_eq!(row.audio.as_deref(), Some("spa"));
+    assert_eq!(row.quality.as_deref(), Some("1080p"));
+}

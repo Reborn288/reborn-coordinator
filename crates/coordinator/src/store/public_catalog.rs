@@ -34,6 +34,133 @@ pub struct PublicItem {
     pub title: Option<String>,
     pub year: Option<i64>,
     pub episode_name: Option<String>,
+    /// HDR formats, e.g. `DV HDR10+` (from the file's headers, else its name).
+    pub hdr: Option<String>,
+    /// Video codec, e.g. `h265`.
+    pub video: Option<String>,
+    /// Audio codecs of the tracks, in order and without repeats (`EAC3,AC3`).
+    pub audio_codecs: Option<String>,
+    /// Subtitle languages (`spa,eng`).
+    pub subs: Option<String>,
+}
+
+/// What the public API tells about a file beyond its title.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MediaAttrs {
+    pub hdr: Option<String>,
+    pub video: Option<String>,
+    pub audio_codecs: Option<String>,
+    pub subs: Option<String>,
+}
+
+fn joined(values: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in values {
+        let v = v.trim().to_string();
+        if !v.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&v)) {
+            out.push(v);
+        }
+    }
+    (!out.is_empty()).then(|| out.join(","))
+}
+
+/// Media details of a file for the API: from its stored headers/MediaInfo,
+/// each one completed from the tags in its name when missing there.
+pub fn media_attrs(media_info_json: Option<&str>, name: Option<&str>) -> MediaAttrs {
+    let info = media_info_json
+        .and_then(|j| serde_json::from_str::<reborn_protocol::FileMediaInfo>(j).ok());
+    let lower = name.unwrap_or("").to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '-'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let video = info
+        .as_ref()
+        .map(|m| m.video_codec.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            tokens.iter().find_map(|t| match *t {
+                "h265" | "x265" | "hevc" => Some("h265".to_string()),
+                "h264" | "x264" | "avc" => Some("h264".to_string()),
+                "av1" => Some("av1".to_string()),
+                "vp9" => Some("vp9".to_string()),
+                _ => None,
+            })
+        });
+    let audio_codecs = info
+        .as_ref()
+        .and_then(|m| joined(m.audio.iter().map(|a| a.codec.clone())))
+        .or_else(|| {
+            joined(tokens.iter().filter_map(|t| {
+                let c = match *t {
+                    "atmos" => "Atmos",
+                    "truehd" => "TrueHD",
+                    "dtshd-ma" | "dts-hd" | "dtshd" => "DTSHD-MA",
+                    "dts-x" | "dtsx" => "DTS-X",
+                    "dts" => "DTS",
+                    "eac3" | "ddp" | "dd+" => "EAC3",
+                    "ac3" | "dd" => "AC3",
+                    "aac" => "AAC",
+                    "flac" => "FLAC",
+                    "opus" => "Opus",
+                    "mp3" => "MP3",
+                    _ => return None,
+                };
+                Some(c.to_string())
+            }))
+        });
+    let subs = info.as_ref().and_then(|m| {
+        joined(
+            m.subtitles
+                .iter()
+                .map(|s| s.language.to_ascii_lowercase())
+                .filter(|l| l != "und"),
+        )
+    });
+    MediaAttrs {
+        hdr: hdr_label(media_info_json, name),
+        video,
+        audio_codecs,
+        subs,
+    }
+}
+
+/// HDR label of a file: its header `hdr_format` when known, else the tags in
+/// its name. Strongest first: `DV`, `HDR10+` (or `HDR10`), `HLG`, else `HDR`.
+pub fn hdr_label(media_info_json: Option<&str>, name: Option<&str>) -> Option<String> {
+    let header = media_info_json
+        .and_then(|j| serde_json::from_str::<reborn_protocol::FileMediaInfo>(j).ok())
+        .map(|m| m.hdr_format)
+        .filter(|h| !h.trim().is_empty());
+    let text = header
+        .or_else(|| name.map(str::to_string))?
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |t: &str| tokens.contains(&t);
+    let mut out = Vec::new();
+    if has("dv") || has("dovi") || text.contains("dolby vision") {
+        out.push("DV");
+    }
+    if has("hdr10+")
+        || has("hdr10plus")
+        || text.contains("hdr10 plus")
+        || text.contains("hdr10+")
+        || text.contains("2094")
+    {
+        out.push("HDR10+");
+    } else if has("hdr10") || text.contains("smpte st 2086") {
+        out.push("HDR10");
+    }
+    if has("hlg") {
+        out.push("HLG");
+    }
+    if out.is_empty() && (has("hdr") || has("pq")) {
+        out.push("HDR");
+    }
+    (!out.is_empty()).then(|| out.join(" "))
 }
 
 fn like_escape(s: &str) -> String {
@@ -108,7 +235,8 @@ impl Store {
         page.push(Value::Integer(q.offset.max(0)));
         let mut st = c.prepare(&format!(
             "SELECT c.nzb_id, c.kind, c.tmdb_id, c.season, c.episode, c.quality, c.audio,
-                    SUM(c.size), MAX(c.published_at), m.title, m.year, e.name
+                    SUM(c.size), MAX(c.published_at), m.title, m.year, e.name,
+                    MAX(c.media_info_json), MAX(c.original_name)
              {from}
              GROUP BY c.nzb_id
              ORDER BY MAX(c.published_at) DESC, c.nzb_id
@@ -132,11 +260,19 @@ impl Store {
                         title: r.get(9)?,
                         year: r.get(10)?,
                         episode_name: r.get(11)?,
+                        hdr: None,
+                        video: None,
+                        audio_codecs: None,
+                        subs: None,
                     },
+                    media_attrs(
+                        r.get::<_, Option<String>>(12)?.as_deref(),
+                        r.get::<_, Option<String>>(13)?.as_deref(),
+                    ),
                 ))
             })?
             .filter_map(|row| {
-                let (id, kind, item) = match row {
+                let (id, kind, item, media) = match row {
                     Ok(x) => x,
                     Err(e) => return Some(Err(e)),
                 };
@@ -144,6 +280,10 @@ impl Store {
                 Some(Ok(PublicItem {
                     nzb_id: id,
                     kind,
+                    hdr: media.hdr,
+                    video: media.video,
+                    audio_codecs: media.audio_codecs,
+                    subs: media.subs,
                     ..item
                 }))
             })
