@@ -34,6 +34,41 @@ pub struct PublicItem {
     pub title: Option<String>,
     pub year: Option<i64>,
     pub episode_name: Option<String>,
+    /// HDR formats, e.g. `DV HDR10+` (from the file's headers, else its name).
+    pub hdr: Option<String>,
+}
+
+/// HDR label of a file: its header `hdr_format` when known, else the tags in
+/// its name. Strongest first: `DV`, `HDR10+` (or `HDR10`), `HLG`, else `HDR`.
+pub fn hdr_label(media_info_json: Option<&str>, name: Option<&str>) -> Option<String> {
+    let header = media_info_json
+        .and_then(|j| serde_json::from_str::<reborn_protocol::FileMediaInfo>(j).ok())
+        .map(|m| m.hdr_format)
+        .filter(|h| !h.trim().is_empty());
+    let text = header
+        .or_else(|| name.map(str::to_string))?
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |t: &str| tokens.contains(&t);
+    let mut out = Vec::new();
+    if has("dv") || has("dovi") || text.contains("dolby vision") {
+        out.push("DV");
+    }
+    if has("hdr10+") || has("hdr10plus") || text.contains("hdr10 plus") || text.contains("hdr10+") {
+        out.push("HDR10+");
+    } else if has("hdr10") || text.contains("smpte st 2086") {
+        out.push("HDR10");
+    }
+    if has("hlg") {
+        out.push("HLG");
+    }
+    if out.is_empty() && (has("hdr") || has("pq")) {
+        out.push("HDR");
+    }
+    (!out.is_empty()).then(|| out.join(" "))
 }
 
 fn like_escape(s: &str) -> String {
@@ -108,7 +143,8 @@ impl Store {
         page.push(Value::Integer(q.offset.max(0)));
         let mut st = c.prepare(&format!(
             "SELECT c.nzb_id, c.kind, c.tmdb_id, c.season, c.episode, c.quality, c.audio,
-                    SUM(c.size), MAX(c.published_at), m.title, m.year, e.name
+                    SUM(c.size), MAX(c.published_at), m.title, m.year, e.name,
+                    MAX(c.media_info_json), MAX(c.original_name)
              {from}
              GROUP BY c.nzb_id
              ORDER BY MAX(c.published_at) DESC, c.nzb_id
@@ -132,6 +168,10 @@ impl Store {
                         title: r.get(9)?,
                         year: r.get(10)?,
                         episode_name: r.get(11)?,
+                        hdr: hdr_label(
+                            r.get::<_, Option<String>>(12)?.as_deref(),
+                            r.get::<_, Option<String>>(13)?.as_deref(),
+                        ),
                     },
                 ))
             })?

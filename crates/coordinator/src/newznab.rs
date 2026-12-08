@@ -243,6 +243,9 @@ pub fn display_title(i: &PublicItem) -> String {
     if let Some(q) = i.quality.as_deref().filter(|q| !q.is_empty()) {
         let _ = write!(t, " {q}");
     }
+    if let Some(h) = i.hdr.as_deref() {
+        let _ = write!(t, " {h}");
+    }
     if let Some(langs) = audio_langs(i.audio.as_deref()) {
         let _ = write!(t, " [{langs}]");
     }
@@ -422,7 +425,35 @@ mod tests {
             title: Some("W.I.T.C.H. & co".into()),
             year: Some(2004),
             episode_name: Some("A <b> name".into()),
+            hdr: None,
         }
+    }
+
+    #[test]
+    fn hdr_from_headers_or_name() {
+        use crate::store::hdr_label;
+        let name = "Regreso al futuro (1985) [tmdbid=105] 4k HDR10 HDR10+ [spa, eng] (h265).mkv";
+        assert_eq!(hdr_label(None, Some(name)).as_deref(), Some("HDR10+"));
+        assert_eq!(
+            hdr_label(None, Some("Dune.2021.2160p.DV.HDR10.mkv")).as_deref(),
+            Some("DV HDR10")
+        );
+        assert_eq!(hdr_label(None, Some("Alien (1979) 1080p [spa].mkv")), None);
+        // the headers win over the name
+        let json = r#"{"width":3840,"height":2160,"video_codec":"h265","hdr_format":"Dolby Vision, HDR10+"}"#;
+        assert_eq!(
+            hdr_label(Some(json), Some(name)).as_deref(),
+            Some("DV HDR10+")
+        );
+        // and HDR shows in the title after the quality
+        let mut i = item();
+        i.quality = Some("2160p".into());
+        i.hdr = Some("HDR10+".into());
+        assert!(
+            display_title(&i).contains("2160p HDR10+ ["),
+            "{}",
+            display_title(&i)
+        );
     }
 
     #[test]
