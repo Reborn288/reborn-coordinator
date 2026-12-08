@@ -467,6 +467,11 @@ UPDATE catalog_files SET normalized_name = NULL
 UPDATE catalog_files SET normalized_name = NULL, audio = NULL
  WHERE match_source = 'local' AND media_info_json IS NULL;
 "#,
+    // 0.1.30 turned Latino (`lat`) into `spa` when reading those names again.
+    r#"
+UPDATE catalog_files SET normalized_name = NULL, audio = NULL
+ WHERE match_source = 'local' AND media_info_json IS NULL;
+"#,
 ];
 
 mod catalog_titles;

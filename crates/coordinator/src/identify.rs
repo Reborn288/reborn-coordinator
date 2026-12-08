@@ -392,17 +392,11 @@ async fn process_item(
         if xcheck.latino_hint {
             warnings.push("latino_audio".into());
         }
-        xcheck.languages
+        keep_latino(xcheck.languages, &fname_langs)
     } else if !fname_langs.is_empty() {
         fname_langs
-            .into_iter()
-            .map(|l| if l == "lat" { "spa".into() } else { l })
-            .collect()
     } else if let Some(a) = &item.audio {
         reborn_media::lang::detect_filename_languages(a, &[])
-            .into_iter()
-            .map(|l| if l == "lat" { "spa".into() } else { l })
-            .collect()
     } else {
         Vec::new()
     };
@@ -708,5 +702,44 @@ async fn identify_unknown(
         Ok(Identification::Unidentified {
             detail: format!("no TMDB match for {:?}", item.original_name),
         })
+    }
+}
+
+/// Latin American Spanish (`lat`) is never merged into `spa`: when the name
+/// says Latino, the header's `spa` track is the Latino one, unless the name
+/// also lists Castilian, in which case both are kept.
+fn keep_latino(mut langs: Vec<String>, fname_langs: &[String]) -> Vec<String> {
+    if !fname_langs.iter().any(|l| l == "lat") || langs.iter().any(|l| l == "lat") {
+        return langs;
+    }
+    let castilian = fname_langs.iter().any(|l| l == "spa");
+    match langs.iter().position(|l| l == "spa") {
+        Some(i) if castilian => langs.insert(i + 1, "lat".into()),
+        Some(i) => langs[i] = "lat".into(),
+        None => langs.push("lat".into()),
+    }
+    langs
+}
+
+#[cfg(test)]
+mod latino_tests {
+    use super::keep_latino;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn latino_is_never_merged_into_spanish() {
+        assert_eq!(
+            keep_latino(v(&["spa", "eng"]), &v(&["lat", "eng"])),
+            v(&["lat", "eng"])
+        );
+        assert_eq!(
+            keep_latino(v(&["spa", "eng"]), &v(&["spa", "lat", "eng"])),
+            v(&["spa", "lat", "eng"])
+        );
+        assert_eq!(keep_latino(v(&["eng"]), &v(&["lat"])), v(&["eng", "lat"]));
+        assert_eq!(keep_latino(v(&["spa"]), &v(&["spa"])), v(&["spa"]));
     }
 }
