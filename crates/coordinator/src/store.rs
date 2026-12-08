@@ -453,6 +453,14 @@ ALTER TABLE replica_checks ADD COLUMN par2_map TEXT;
 ALTER TABLE replica_checks ADD COLUMN known_bad TEXT;
 ALTER TABLE replica_tasks ADD COLUMN final_bad TEXT;
 "#,
+    // Uploads from a worker arrived without quality/audio and identification
+    // did not store what it read from the file name: identify them again so
+    // the public API gets their languages.
+    r#"
+UPDATE catalog_files SET normalized_name = NULL
+ WHERE provenance = 'local_generated' AND match_status = 'confirmed'
+   AND (audio IS NULL OR audio = '' OR quality IS NULL OR quality = '');
+"#,
 ];
 
 mod catalog_titles;
@@ -3796,6 +3804,26 @@ impl Store {
             runtime_mins,
             episode_name,
         }))
+    }
+
+    /// Fills quality and audio languages read during identification, only
+    /// where the entry has none (an uploader's or CSV value is kept).
+    pub fn fill_catalog_media(
+        &self,
+        id: i64,
+        quality: Option<&str>,
+        audio: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let quality = quality.map(str::trim).filter(|q| !q.is_empty());
+        let audio = audio.map(str::trim).filter(|a| !a.is_empty());
+        self.conn.lock().unwrap().execute(
+            "UPDATE catalog_files
+             SET quality = COALESCE(NULLIF(quality, ''), ?2),
+                 audio = COALESCE(NULLIF(audio, ''), ?3)
+             WHERE id = ?1",
+            params![id, quality, audio],
+        )?;
+        Ok(())
     }
 
     /// Persists automatic identification, Palantir `normalized_name`, warnings

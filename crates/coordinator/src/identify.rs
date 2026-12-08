@@ -462,8 +462,10 @@ async fn process_item(
     let id = item.id;
     let detail = extra_detail
         .or_else(|| (!warnings.is_empty()).then(|| format!("warnings={}", warnings.join(","))));
+    let audio = fallback_langs.join(",");
     store
         .run(move |s| {
+            s.fill_catalog_media(id, Some(&fallback_fmt), Some(&audio))?;
             s.apply_catalog_identification(
                 id,
                 Some(kind),
