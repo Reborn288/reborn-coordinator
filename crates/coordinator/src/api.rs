@@ -898,6 +898,28 @@ async fn delete_job(State(st): State<Shared>, Path(id): Path<String>) -> ApiResu
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct UnavailableBody {
+    kind: crate::media::Kind,
+    /// false = only count the jobs that would go back to the queue.
+    #[serde(default)]
+    apply: bool,
+}
+
+/// Jobs of one kind whose link was reported down go back to the queue as
+/// new (attempts, error, delay and down reports cleared).
+async fn reset_unavailable(
+    State(st): State<Shared>,
+    Json(b): Json<UnavailableBody>,
+) -> ApiResult<Json<crate::store::UnavailableReset>> {
+    let n = now();
+    Ok(Json(
+        st.store
+            .run(move |s| s.reset_unavailable(b.kind, b.apply, n))
+            .await?,
+    ))
+}
+
 async fn retry_job(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let n = now();
     st.store.run(move |s| s.retry_job(&id, n)).await?;
@@ -1374,6 +1396,8 @@ struct SettingsView {
     tmdb_pending: i64,
     /// Last problem talking to TMDB (`invalid_key`, `network`), if any.
     tmdb_error: Option<String>,
+    /// Films and episodes handed out per cycle (`"1:5"`), or `"off"`.
+    dispatch_mix: String,
 }
 
 async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>> {
@@ -1396,6 +1420,16 @@ async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>>
                     min_worker_version: s.setting(crate::store::KEY_MIN_WORKER_VERSION)?,
                     community_visible: s.setting(crate::store::KEY_COMMUNITY_HIDDEN)?.as_deref()
                         != Some("1"),
+                    dispatch_mix: match crate::store::parse_dispatch_mix(
+                        s.setting(crate::store::KEY_DISPATCH_MIX)?.as_deref(),
+                    ) {
+                        Ok(Some((m, e))) => format!("{m}:{e}"),
+                        Ok(None) => "off".into(),
+                        Err(_) => {
+                            let (m, e) = crate::store::DEFAULT_DISPATCH_MIX;
+                            format!("{m}:{e}")
+                        }
+                    },
                 })
             })
             .await?,
@@ -1416,6 +1450,8 @@ struct SettingsBody {
     community_visible: Option<bool>,
     /// Absent = keep; empty = remove.
     tmdb_api_key: Option<String>,
+    /// Absent = keep; `"1:5"` (films:episodes) or `"off"`.
+    dispatch_mix: Option<String>,
 }
 
 async fn save_settings(
@@ -1479,6 +1515,15 @@ async fn save_settings(
         return Err(bad("minimum version must look like 0.1.2"));
     }
     let community = b.community_visible;
+    let mix = match b.dispatch_mix.as_deref().map(str::trim) {
+        None => None,
+        Some(v) => Some(
+            match crate::store::parse_dispatch_mix(Some(v)).map_err(|e| bad(&e))? {
+                Some((m, e)) => format!("{m}:{e}"),
+                None => "off".to_string(),
+            },
+        ),
+    };
     st.store
         .run(move |s| {
             for (k, v) in [
@@ -1489,6 +1534,7 @@ async fn save_settings(
                 (KEY_LATEST_VERSION, ver),
                 (crate::store::KEY_MIN_WORKER_VERSION, min_ver),
                 (crate::tmdb::KEY_API_KEY, tmdb_key),
+                (crate::store::KEY_DISPATCH_MIX, mix),
             ] {
                 if let Some(v) = v {
                     s.set_setting(k, (!v.is_empty()).then_some(v.as_str()))?;
@@ -1979,6 +2025,7 @@ pub fn router(state: Shared) -> Router {
             post(import_links).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
         )
         .route("/jobs/bulk", post(bulk_jobs))
+        .route("/jobs/reset-unavailable", post(reset_unavailable))
         .route("/jobs/{id}", delete(delete_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/meta", post(set_job_meta))

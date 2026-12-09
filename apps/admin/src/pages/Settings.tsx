@@ -2,7 +2,7 @@ import { Bot, Film, KeyRound, Monitor, Pencil, Plus, ShieldCheck, Trash } from "
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnrollCard from "../components/EnrollCard";
-import { Button, Card, Chip, Input, Label, Notice, SectionTitle, Status } from "../components/ui";
+import { Button, Card, Chip, Input, Label, Notice, SectionTitle, Select, Status } from "../components/ui";
 import { api, type ReplicaAccount, type Settings } from "../lib/api";
 
 function Group({ icon: Icon, title, children }: { icon: typeof Bot; title: string; children: React.ReactNode }) {
@@ -53,6 +53,8 @@ export default function SettingsPage() {
   const [tmdbKey, setTmdbKey] = useState("");
   const [version, setVersion] = useState("");
   const [minVersion, setMinVersion] = useState("");
+  const [mix, setMix] = useState("");
+  const [downKind, setDownKind] = useState<"movie" | "series">("movie");
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const load = () =>
     Promise.all([api.settings(), api.replicaAccounts()]).then(([v, rep]) => {
@@ -62,6 +64,7 @@ export default function SettingsPage() {
       setStatsTopic(v.telegram_stats_topic_id ?? "");
       setVersion(v.latest_worker_version ?? "");
       setMinVersion(v.min_worker_version ?? "");
+      setMix(v.dispatch_mix);
       setAccounts(rep.accounts);
       setMaxAccounts(rep.max_accounts);
     });
@@ -359,6 +362,65 @@ export default function SettingsPage() {
                 {t("settings.tmdbRemove")}
               </Button>
             )}
+          </div>
+        </Card>
+        <Card className="space-y-5">
+          <div>
+            <SectionTitle hint={t("settings.mixHelp")}>{t("settings.mix")}</SectionTitle>
+            <Label htmlFor="dispatch-mix">{t("settings.mixLabel")}</Label>
+            <div className="flex flex-wrap gap-2">
+              <Input id="dispatch-mix" className="max-w-xs" value={mix} placeholder="1:5" onChange={(e) => setMix(e.target.value)} />
+              <Button disabled={!mix.trim()} onClick={() => run(() => api.saveSettings({ dispatch_mix: mix }), t("settings.saved"))}>
+                {t("settings.save")}
+              </Button>
+            </div>
+          </div>
+          <div className="border-t border-line pt-4">
+            <SectionTitle hint={t("settings.unavailableHelp")}>{t("settings.unavailable")}</SectionTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <Select
+                aria-label={t("settings.unavailable")}
+                className="max-w-xs"
+                value={downKind}
+                onChange={(e) => setDownKind(e.target.value as "movie" | "series")}
+              >
+                <option value="movie">{t("settings.kindMovie")}</option>
+                <option value="series">{t("settings.kindSeries")}</option>
+              </Select>
+              <Button
+                variant="outline"
+                onClick={async () => {
+                  setMsg(null);
+                  try {
+                    const r = await api.resetUnavailable(downKind, false);
+                    setMsg({ ok: true, text: t("settings.unavailableFound", { jobs: r.jobs }) });
+                  } catch (e) {
+                    setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
+                  }
+                }}
+              >
+                {t("settings.unavailableCount")}
+              </Button>
+              <Button
+                onClick={async () => {
+                  setMsg(null);
+                  try {
+                    const c = await api.resetUnavailable(downKind, false);
+                    if (c.jobs === 0) {
+                      setMsg({ ok: true, text: t("settings.unavailableFound", { jobs: 0 }) });
+                      return;
+                    }
+                    if (!confirm(t("settings.unavailableConfirm", { jobs: c.jobs }))) return;
+                    const r = await api.resetUnavailable(downKind, true);
+                    setMsg({ ok: true, text: t("settings.unavailableDone", { jobs: r.jobs }) });
+                  } catch (e) {
+                    setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
+                  }
+                }}
+              >
+                {t("settings.unavailableApply")}
+              </Button>
+            </div>
           </div>
         </Card>
       </Group>

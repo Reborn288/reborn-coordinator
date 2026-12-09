@@ -103,8 +103,10 @@ export const api = {
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
   settings: () => req<Settings>("GET", "/settings"),
-  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; telegram_stats_chat_id?: string; telegram_stats_topic_id?: string; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string }) =>
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; telegram_stats_chat_id?: string; telegram_stats_topic_id?: string; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string; dispatch_mix?: string }) =>
     req("POST", "/settings", b),
+  resetUnavailable: (kind: "movie" | "series", apply: boolean) =>
+    req<{ jobs: number; applied: boolean }>("POST", "/jobs/reset-unavailable", { kind, apply }),
   telegramTest: () => req("POST", "/telegram/test"),
   telegramStatsTest: () => req("POST", "/telegram/stats-test"),
   tmdbTest: () => req("POST", "/tmdb/test"),
@@ -153,6 +155,8 @@ export interface Settings {
   tmdb_pending: number;
   /** Last problem with TMDB: "invalid_key" or "network". */
   tmdb_error: string | null;
+  /** Films and episodes handed out per turn ("1:5"), or "off". */
+  dispatch_mix: string;
 }
 
 /** Cached TMDB data of a row (absent when the row has no TMDB id). */

@@ -486,9 +486,94 @@ CREATE INDEX worker_upload_samples_worker ON worker_upload_samples(worker_id, at
 ALTER TABLE workers ADD COLUMN peak_upload_bps INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workers ADD COLUMN peak_upload_bps_at INTEGER;
 "#,
+    // Content metadata imported from a catalog (see `store::content_meta`):
+    // release date, category and genres as TMDB genre ids. Jobs copy the
+    // release date into `dispatch_date` (kept in step by triggers) so the
+    // queue walks one index: films and episodes alternate, oldest first.
+    // `dispatch_date` = '9999-12-31' when unknown, so those go last.
+    r#"
+CREATE TABLE content_meta (
+    kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+    tmdb_id INTEGER NOT NULL,
+    release_date TEXT,
+    category TEXT,
+    source TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, tmdb_id)
+) WITHOUT ROWID;
+CREATE TABLE genres (
+    id INTEGER PRIMARY KEY,
+    name_es TEXT NOT NULL
+);
+INSERT INTO genres (id, name_es) VALUES
+    (28, 'Acción'), (12, 'Aventura'), (16, 'Animación'), (35, 'Comedia'),
+    (80, 'Crimen'), (99, 'Documental'), (18, 'Drama'), (10751, 'Familia'),
+    (14, 'Fantasía'), (36, 'Historia'), (27, 'Terror'), (10402, 'Música'),
+    (9648, 'Misterio'), (10749, 'Romance'), (878, 'Ciencia ficción'),
+    (10770, 'Película de TV'), (53, 'Suspense'), (10752, 'Bélica'), (37, 'Western'),
+    (10759, 'Acción y aventura'), (10762, 'Peques'), (10763, 'Actualidad'),
+    (10764, 'Reality'), (10765, 'Ciencia ficción y fantasía'), (10766, 'Telenovela'),
+    (10767, 'Programa de TV'), (10768, 'Bélica y política');
+CREATE TABLE content_genres (
+    kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+    tmdb_id INTEGER NOT NULL,
+    genre_id INTEGER NOT NULL REFERENCES genres(id),
+    PRIMARY KEY (kind, tmdb_id, genre_id)
+) WITHOUT ROWID;
+CREATE INDEX content_genres_genre ON content_genres(genre_id, kind, tmdb_id);
+ALTER TABLE jobs ADD COLUMN dispatch_date TEXT NOT NULL DEFAULT '9999-12-31';
+CREATE INDEX jobs_dispatch ON jobs(state, kind, priority DESC, dispatch_date, season, episode, created_at);
+UPDATE jobs SET dispatch_date = COALESCE(
+    (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+      WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+    '9999-12-31')
+ WHERE kind IS NOT NULL AND tmdb_id IS NOT NULL;
+CREATE TRIGGER jobs_dispatch_insert AFTER INSERT ON jobs
+WHEN NEW.kind IS NOT NULL AND NEW.tmdb_id IS NOT NULL
+BEGIN
+    UPDATE jobs SET dispatch_date = COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = NEW.kind AND m.tmdb_id = NEW.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = NEW.kind AND t.tmdb_id = NEW.tmdb_id AND t.status = 'ok'),
+        '9999-12-31')
+     WHERE id = NEW.id;
+END;
+CREATE TRIGGER jobs_dispatch_media AFTER UPDATE OF kind, tmdb_id ON jobs
+BEGIN
+    UPDATE jobs SET dispatch_date = COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = NEW.kind AND m.tmdb_id = NEW.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = NEW.kind AND t.tmdb_id = NEW.tmdb_id AND t.status = 'ok'),
+        '9999-12-31')
+     WHERE id = NEW.id;
+END;
+CREATE TRIGGER content_meta_dispatch_insert AFTER INSERT ON content_meta
+WHEN NULLIF(NEW.release_date, '') IS NOT NULL
+BEGIN
+    UPDATE jobs SET dispatch_date = NEW.release_date
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND dispatch_date IS NOT NEW.release_date;
+END;
+CREATE TRIGGER content_meta_dispatch_update AFTER UPDATE OF release_date ON content_meta
+WHEN NULLIF(NEW.release_date, '') IS NOT NULL
+BEGIN
+    UPDATE jobs SET dispatch_date = NEW.release_date
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND dispatch_date IS NOT NEW.release_date;
+END;
+CREATE TRIGGER tmdb_meta_dispatch AFTER INSERT ON tmdb_meta
+WHEN NEW.status = 'ok' AND NULLIF(NEW.release_date, '') IS NOT NULL
+ AND NOT EXISTS (SELECT 1 FROM content_meta m WHERE m.kind = NEW.kind AND m.tmdb_id = NEW.tmdb_id
+                 AND NULLIF(m.release_date, '') IS NOT NULL)
+BEGIN
+    UPDATE jobs SET dispatch_date = NEW.release_date
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND dispatch_date IS NOT NEW.release_date;
+END;
+"#,
 ];
 
 mod catalog_titles;
+mod content_meta;
 mod external_nzb;
 mod public_catalog;
 mod public_lists;
@@ -500,6 +585,10 @@ mod tmdb;
 mod upload_speed;
 mod uploaders;
 pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
+pub use content_meta::{
+    DEFAULT_DISPATCH_MIX, KEY_DISPATCH_MIX, MetaImportReport, UnavailableReset, genre_id,
+    parse_dispatch_mix,
+};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{MediaAttrs, PublicItem, PublicQuery, hdr_label, media_attrs};
 pub use public_lists::{
@@ -2254,9 +2343,15 @@ impl Store {
 
     /// Atomically assigns the highest-priority runnable job to `worker_id`.
     /// Next job to hand out: new content first, repeated content only when no
-    /// new content is waiting; then priority and age. One query per state so
-    /// SQLite walks the `jobs_queue` index in order and stops at the first
-    /// match instead of sorting every pending job.
+    /// new content is waiting. With the film/episode mix on (default 1:5, see
+    /// [`KEY_DISPATCH_MIX`]) the kind whose turn it is goes first, then the
+    /// other one and jobs not identified yet, so no worker waits while there
+    /// is work (a higher manual priority still goes first, whatever its
+    /// kind); within a kind by priority, then oldest release
+    /// (`dispatch_date`), season, episode and age. With the mix off: priority
+    /// and age. One query per state and kind so SQLite walks an index in
+    /// order and stops at the first match instead of sorting every pending
+    /// job.
     fn next_job(
         tx: &Connection,
         worker_id: &str,
@@ -2280,56 +2375,102 @@ impl Store {
             .optional()?
             .flatten();
         let account = account_key(source_account.as_deref(), worker_id);
+        let setting = |key: &str| -> Result<Option<String>, StoreError> {
+            Ok(tx
+                .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?)
+        };
+        // An unreadable mix setting falls back to the default (never stalls the queue).
+        let mix = parse_dispatch_mix(setting(KEY_DISPATCH_MIX)?.as_deref())
+            .unwrap_or(Some(DEFAULT_DISPATCH_MIX));
+        let counter: u64 = setting(content_meta::KEY_DISPATCH_COUNTER)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let (kinds, order): (&[&str], &str) = match mix {
+            None => (&[""], "priority DESC, created_at ASC"),
+            Some((films, episodes)) => {
+                let films_turn = counter % u64::from(films + episodes) < u64::from(films);
+                (
+                    if films_turn {
+                        &[
+                            "AND kind = 'movie'",
+                            "AND kind = 'series'",
+                            "AND kind IS NULL",
+                        ]
+                    } else {
+                        &[
+                            "AND kind = 'series'",
+                            "AND kind = 'movie'",
+                            "AND kind IS NULL",
+                        ]
+                    },
+                    "priority DESC, dispatch_date, season, episode, created_at",
+                )
+            }
+        };
         for only_new in [true, false] {
             let new_filter = if only_new {
                 format!("AND NOT {REPEATED}")
             } else {
                 String::new()
             };
-            let mut best: Option<(i64, i64, String, String, i64)> = None;
+            // A link that failed waits until every pending one was tried:
+            // pending first, then retrying.
             for state in ["pending", "retrying"] {
-                let sql = format!(
-                    "SELECT priority, created_at, id, link, attempts FROM jobs
-                     WHERE state = ?1 AND attempts < max_attempts
-                       AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
-                       AND (?2 OR replica_generation = 0 OR NOT EXISTS (
-                           SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
-                       ))
-                       AND not_before <= ?4
-                       AND NOT EXISTS (
-                           SELECT 1 FROM job_unavailable_reports r
-                           WHERE r.job_id = jobs.id AND r.account = ?5 AND r.reported_at > ?6
-                       )
-                       {new_filter} {compatible_source}
-                     ORDER BY priority DESC, created_at ASC LIMIT 1"
-                );
-                let row: Option<(i64, i64, String, String, i64)> = tx
-                    .query_row(
-                        &sql,
-                        params![
-                            state,
-                            fresh_checkpoint,
-                            worker_id,
-                            now,
-                            account,
-                            now - UNAVAILABLE_SAME_ACCOUNT_SECS
-                        ],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                    )
-                    .optional()?;
-                // A link that failed waits until every pending one was tried:
-                // pending first, then retrying (each by priority and age).
-                if let Some(r) = row
-                    && best.as_ref().is_none_or(|b| (-r.0, r.1) < (-b.0, b.1))
-                {
-                    best = Some(r);
+                // The best job of each kind; the kind whose turn it is wins
+                // unless another has a higher manual priority.
+                let mut best: Option<(i64, String, String, i64)> = None;
+                for kind_filter in kinds {
+                    let sql = format!(
+                        "SELECT priority, id, link, attempts FROM jobs
+                         WHERE state = ?1 {kind_filter} AND attempts < max_attempts
+                           AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
+                           AND (?2 OR replica_generation = 0 OR NOT EXISTS (
+                               SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
+                           ))
+                           AND not_before <= ?4
+                           AND NOT EXISTS (
+                               SELECT 1 FROM job_unavailable_reports r
+                               WHERE r.job_id = jobs.id AND r.account = ?5 AND r.reported_at > ?6
+                           )
+                           {new_filter} {compatible_source}
+                         ORDER BY {order} LIMIT 1"
+                    );
+                    let row: Option<(i64, String, String, i64)> = tx
+                        .query_row(
+                            &sql,
+                            params![
+                                state,
+                                fresh_checkpoint,
+                                worker_id,
+                                now,
+                                account,
+                                now - UNAVAILABLE_SAME_ACCOUNT_SECS
+                            ],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some(r) = row
+                        && best.as_ref().is_none_or(|b| r.0 > b.0)
+                    {
+                        best = Some(r);
+                    }
                 }
-                if best.is_some() {
-                    break;
+                if let Some((_, id, link, attempts)) = best {
+                    if mix.is_some() {
+                        tx.execute(
+                            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                            params![
+                                content_meta::KEY_DISPATCH_COUNTER,
+                                counter.wrapping_add(1).to_string()
+                            ],
+                        )?;
+                    }
+                    return Ok(Some((id, link, attempts)));
                 }
-            }
-            if let Some((_, _, id, link, attempts)) = best {
-                return Ok(Some((id, link, attempts)));
             }
         }
         Ok(None)

@@ -1700,3 +1700,220 @@ fn retry_rounds_skip_links_confirmed_unavailable() {
     assert_eq!(j.state, "failed");
     assert_eq!(s.start_retry_round(t + 1_000_000).unwrap(), 0);
 }
+
+/// A catalog database like the one `import_catalog_meta` reads:
+/// `(tmdb, fecha, genero)` for films and series.
+fn catalog_db(path: &std::path::Path, films: &[(i64, &str, &str)], series: &[(i64, &str, &str)]) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE pelis (tmdb INTEGER NOT NULL UNIQUE, titulo TEXT NOT NULL DEFAULT '', fecha TEXT,
+                             genero TEXT, categoria TEXT NOT NULL DEFAULT 'Película');
+         CREATE TABLE series (tmdb INTEGER NOT NULL UNIQUE, titulo TEXT NOT NULL DEFAULT '', fecha TEXT,
+                              genero TEXT, categoria TEXT NOT NULL DEFAULT 'General');",
+    )
+    .unwrap();
+    for (table, rows) in [("pelis", films), ("series", series)] {
+        for (id, date, genres) in rows {
+            c.execute(
+                &format!("INSERT INTO {table} (tmdb, fecha, genero) VALUES (?1, ?2, ?3)"),
+                rusqlite::params![id, date, genres],
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn films_and_episodes_alternate_oldest_release_first() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // films queued before their dates are known; film 4 never gets one
+    s.import_typed(
+        "1,https://hoster.example/f1,0,1080p,spa\n2,https://hoster.example/f2,0,1080p,spa\n\
+         3,https://hoster.example/f3,0,1080p,spa\n4,https://hoster.example/f4,0,1080p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    let catalog = dir.path().join("catalog.db");
+    catalog_db(
+        &catalog,
+        &[
+            (1, "2001-01-01", "Drama"),
+            (2, "1990-01-01", "Comedia"),
+            (3, "2010-01-01", "Terror"),
+        ],
+        &[(10, "2005-01-01", "Drama"), (11, "1995-01-01", "Comedia")],
+    );
+    s.import_catalog_meta(&catalog, T0).unwrap();
+    // episodes queued after the import, newest series and last episodes first
+    let mut eps = String::new();
+    for show in [10, 11] {
+        for e in (1..=6).rev() {
+            eps.push_str(&format!(
+                "{show},1,{e},https://hoster.example/s{show}e{e},0,720p,spa\n"
+            ));
+        }
+    }
+    s.import_typed(&eps, Kind::Series, T0 + 1).unwrap();
+
+    let mut order = Vec::new();
+    for i in 0..17 {
+        let (w, _) = worker(&s, &format!("w{i}"));
+        match s.claim(&w, T0 + 2 + i).unwrap() {
+            Some(c) => order.push(
+                s.job(&c.assignment.job_id)
+                    .unwrap()
+                    .link
+                    .trim_start_matches("https://hoster.example/")
+                    .to_string(),
+            ),
+            None => break,
+        }
+    }
+    assert_eq!(
+        order,
+        [
+            "f2", "s11e1", "s11e2", "s11e3", "s11e4", "s11e5", //
+            "f1", "s11e6", "s10e1", "s10e2", "s10e3", "s10e4", //
+            "f3", "s10e5", "s10e6", // no more episodes: the film without a date
+            "f4",
+        ]
+    );
+}
+
+#[test]
+fn higher_priority_beats_the_turn_and_the_mix_can_be_turned_off() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_typed(
+        "1,https://hoster.example/f1,0,1080p,spa\n2,https://hoster.example/f2,0,1080p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    s.import_typed(
+        "10,1,1,https://hoster.example/e1,0,720p,spa\n10,1,2,https://hoster.example/e2,7,720p,spa",
+        Kind::Series,
+        T0 + 1,
+    )
+    .unwrap();
+    let next = |i: i64| {
+        let (w, _) = worker(&s, &format!("w{i}"));
+        let c = s.claim(&w, T0 + 10 + i).unwrap().unwrap();
+        s.job(&c.assignment.job_id).unwrap().link
+    };
+    // films' turn, but the episode with priority 7 goes first
+    assert_eq!(next(0), "https://hoster.example/e2");
+    s.set_setting(KEY_DISPATCH_MIX, Some("off")).unwrap();
+    // off: priority, then age in the queue (the films were queued first)
+    assert_eq!(next(1), "https://hoster.example/f1");
+    assert_eq!(next(2), "https://hoster.example/f2");
+    assert_eq!(next(3), "https://hoster.example/e1");
+}
+
+#[test]
+fn catalog_meta_import_maps_genres_and_is_repeatable() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.db");
+    catalog_db(
+        &catalog,
+        &[
+            (550, "1999-10-15", "Suspense#Drama"),
+            (78, "1982/06/25", "Animacíon#Cocina"),
+        ],
+        &[(1399, "2011-04-17", "Acción#Drama#Drama")],
+    );
+    let r = s.import_catalog_meta(&catalog, T0).unwrap();
+    assert_eq!((r.movies, r.series, r.without_date), (2, 1, 1));
+    assert_eq!(r.genre_links, 5);
+    assert_eq!(r.unknown_genres.get("Cocina"), Some(&1));
+    assert_eq!(s.content_genres(Kind::Movie, 550).unwrap(), [18, 53]);
+    assert_eq!(s.content_genres(Kind::Movie, 78).unwrap(), [16]);
+    assert_eq!(s.content_genres(Kind::Series, 1399).unwrap(), [18, 10759]);
+    assert_eq!(
+        s.content_release_date(Kind::Movie, 550).unwrap().as_deref(),
+        Some("1999-10-15")
+    );
+    assert_eq!(s.content_release_date(Kind::Movie, 78).unwrap(), None);
+    // again: same result, nothing duplicated
+    let again = s.import_catalog_meta(&catalog, T0 + 1).unwrap();
+    assert_eq!(again.genre_links, 5);
+    assert_eq!(s.content_genres(Kind::Movie, 550).unwrap(), [18, 53]);
+}
+
+#[test]
+fn films_marked_down_go_back_to_the_queue() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_typed(
+        "1,https://hoster.example/down,0,1080p,spa\n2,https://hoster.example/broken,0,1080p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    s.import_typed(
+        "10,1,1,https://hoster.example/ep-down,0,720p,spa",
+        Kind::Series,
+        T0,
+    )
+    .unwrap();
+    s.set_setting(KEY_DISPATCH_MIX, Some("off")).unwrap();
+    let (w, _) = worker(&s, "w");
+    let by_link = |l: &str| s.list_jobs(None, Some(l), 10, 0).unwrap().pop().unwrap();
+    // the two films and the episode reported down; "broken" fails otherwise
+    for (i, link) in ["down", "broken", "ep-down"].iter().enumerate() {
+        let now = T0 + 1 + i as i64;
+        let a = s.claim(&w, now).unwrap().unwrap().assignment;
+        assert_eq!(
+            s.job(&a.job_id).unwrap().link,
+            format!("https://hoster.example/{link}")
+        );
+        if *link == "broken" {
+            s.fail(
+                &w,
+                &FailRequest {
+                    assignment_id: a.assignment_id,
+                    lease_token: a.lease_token,
+                    error: "transfer: TLS error".into(),
+                    retryable: true,
+                    retry_after_secs: None,
+                    source_account: None,
+                    release: false,
+                },
+                now,
+            )
+            .unwrap();
+        } else {
+            fail_down(&s, &w, a, Some("acct"), now);
+        }
+    }
+    assert_eq!(by_link("/down").state, "retrying");
+    assert!(by_link("/down").not_before > T0);
+
+    let dry = s.reset_unavailable(Kind::Movie, false, T0 + 10).unwrap();
+    assert_eq!((dry.jobs, dry.applied), (1, false));
+    assert_eq!(
+        by_link("/down").state,
+        "retrying",
+        "a dry run changes nothing"
+    );
+
+    let done = s.reset_unavailable(Kind::Movie, true, T0 + 10).unwrap();
+    assert_eq!((done.jobs, done.applied), (1, true));
+    let film = by_link("/down");
+    assert_eq!(
+        (film.state.as_str(), film.attempts, film.not_before),
+        ("pending", 0, 0)
+    );
+    assert_eq!(film.last_error, None);
+    // other failures and other kinds are left alone
+    assert_eq!(by_link("broken").state, "retrying");
+    assert_eq!(by_link("ep-down").state, "retrying");
+    // the same account gets it again at once: its down report is gone
+    let a = s.claim(&w, T0 + 11).unwrap().unwrap().assignment;
+    assert_eq!(a.job_id, film.id);
+}

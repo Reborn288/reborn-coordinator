@@ -71,8 +71,15 @@ async fn main() {
         [command] if command == "enqueue-external-nzbs" => external_nzb_command(None, false),
         [command] if command == "import-nzb-worker-links" => external_nzb_command(None, true),
         [command, guid] if command == "external-nzb-status" => external_nzb_command(Some(guid), false),
+        [command, catalog] if command == "import-meta" => import_meta_command(catalog),
+        [command, kind] if command == "reset-unavailable" => reset_unavailable_command(kind, false),
+        [command, kind, apply] if command == "reset-unavailable" && apply == "--apply" => {
+            reset_unavailable_command(kind, true)
+        }
         [] => run_server().await,
-        _ => Err("expected --version, healthcheck, enqueue-external-nzbs, import-nzb-worker-links, or external-nzb-status GUID".into()),
+        _ => Err("expected --version, healthcheck, enqueue-external-nzbs, import-nzb-worker-links, \
+                  external-nzb-status GUID, import-meta CATALOG.db, or reset-unavailable movie|series [--apply]"
+            .into()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -82,6 +89,45 @@ async fn main() {
 
 fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var("REBORN_COORD_DATA").unwrap_or_else(|_| "./data".into()))
+}
+
+fn open_store() -> Result<store::Store, String> {
+    let path = data_dir().join("coordinator.db");
+    if !path.is_file() {
+        return Err("coordinator database not found".into());
+    }
+    store::Store::open(&path, store::QueueSettings::default()).map_err(|e| e.to_string())
+}
+
+fn print_json(v: &impl serde::Serialize) -> Result<(), String> {
+    serde_json::to_writer(std::io::stdout().lock(), v).map_err(|e| e.to_string())?;
+    println!();
+    Ok(())
+}
+
+/// `reborn-coordinator import-meta CATALOG.db`: release dates, categories
+/// and genres from a catalog database (`pelis`/`series` tables), read-only.
+fn import_meta_command(catalog: &str) -> Result<(), String> {
+    let catalog = PathBuf::from(catalog);
+    if !catalog.is_file() {
+        return Err("catalog database not found".into());
+    }
+    let report = open_store()?
+        .import_catalog_meta(&catalog, api::now())
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
+}
+
+/// `reborn-coordinator reset-unavailable movie|series [--apply]`: jobs whose
+/// link was reported down go back to the queue as new. Without `--apply`
+/// it only counts them.
+fn reset_unavailable_command(kind: &str, apply: bool) -> Result<(), String> {
+    let kind =
+        reborn_coordinator::media::Kind::parse(kind).ok_or("kind must be movie or series")?;
+    let report = open_store()?
+        .reset_unavailable(kind, apply, api::now())
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
 }
 
 fn external_nzb_command(guid: Option<&str>, as_worker_links: bool) -> Result<(), String> {
