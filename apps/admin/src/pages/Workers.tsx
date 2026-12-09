@@ -90,9 +90,20 @@ function Person({ w, minVersion, reload }: { w: Worker; minVersion: string | nul
         )}
       </div>
 
-      <div className="flex items-center gap-3 sm:w-48 sm:justify-end">
+      <div className="flex items-center gap-3 sm:w-64 sm:justify-end">
         <div className="text-right">
-          <div className="text-lg font-semibold tabular-nums">{formatSpeed(cur?.upload_bps)}</div>
+          <div className="text-lg font-semibold tabular-nums">{formatSpeed(w.upload_bps_avg ?? cur?.upload_bps)}</div>
+          {w.upload_bps_avg !== undefined && (
+            <div className="whitespace-nowrap text-xs tabular-nums text-muted">{t("workers.speedAvg", { now: formatSpeed(cur?.upload_bps ?? 0) })}</div>
+          )}
+          {!!w.peak_upload_bps && (
+            <div className="whitespace-nowrap text-xs tabular-nums text-muted">
+              {t("workers.speedPeak", {
+                speed: formatSpeed(w.peak_upload_bps),
+                when: ago(w.peak_upload_bps_at, i18n.language),
+              })}
+            </div>
+          )}
           <div className="text-xs text-muted">{t("workers.totals", { done: w.jobs_completed, failed: w.jobs_failed, up: formatBytes(w.bytes_uploaded) })}</div>
         </div>
         {!w.revoked && (

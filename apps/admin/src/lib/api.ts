@@ -250,6 +250,8 @@ export interface Home {
   published_today: number;
   /** Sum of every active upload, bytes per second. */
   upload_bps: number;
+  /** Sum of every worker's average over the last 5 minutes, across jobs. */
+  upload_bps_avg?: number;
   recent: CatalogRow[];
   active: Job[];
 }
@@ -337,6 +339,11 @@ export interface Worker {
   created_at: number;
   /** What it is uploading right now. */
   current: WorkerActivity | null;
+  /** Average upload speed over the last 5 minutes, across jobs. */
+  upload_bps_avg?: number;
+  /** Highest upload speed measured (over one heartbeat) and when. */
+  peak_upload_bps?: number;
+  peak_upload_bps_at?: number | null;
 }
 export interface CatalogMediaInfo {
   width?: number;

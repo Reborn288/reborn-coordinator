@@ -472,6 +472,20 @@ UPDATE catalog_files SET normalized_name = NULL, audio = NULL
 UPDATE catalog_files SET normalized_name = NULL, audio = NULL
  WHERE match_source = 'local' AND media_info_json IS NULL;
 "#,
+    // Upload speed per worker across jobs (see `upload_speed`): bytes each
+    // report added, and the highest speed measured.
+    r#"
+CREATE TABLE worker_upload_samples (
+    worker_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    since INTEGER NOT NULL,
+    bytes INTEGER NOT NULL
+);
+CREATE INDEX worker_upload_samples_at ON worker_upload_samples(at);
+CREATE INDEX worker_upload_samples_worker ON worker_upload_samples(worker_id, at);
+ALTER TABLE workers ADD COLUMN peak_upload_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN peak_upload_bps_at INTEGER;
+"#,
 ];
 
 mod catalog_titles;
@@ -483,6 +497,7 @@ mod replica_tasks;
 mod rounds;
 mod spools;
 mod tmdb;
+mod upload_speed;
 mod uploaders;
 pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
@@ -499,6 +514,7 @@ pub use replica_tasks::{
 pub use rounds::MAX_ROUNDS;
 pub(crate) use spools::FALLBACK;
 pub use tmdb::{MediaKey, WorkerActivity};
+pub use upload_speed::SPEED_WINDOW_SECS;
 pub use uploaders::WorkerIdentity;
 
 /// Setting that hides the community view from workers (absent = shown).
@@ -706,6 +722,11 @@ pub struct WorkerRow {
     pub bytes_uploaded: i64,
     pub jobs_completed: i64,
     pub jobs_failed: i64,
+    /// Average upload speed over the last [`SPEED_WINDOW_SECS`], across jobs.
+    pub upload_bps_avg: i64,
+    /// Highest upload speed measured (over one heartbeat).
+    pub peak_upload_bps: i64,
+    pub peak_upload_bps_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1266,6 +1287,10 @@ impl Store {
             });
         }
         let to_u64 = |v: i64| v.max(0) as u64;
+        // Speed of each worker over the last minutes, across jobs (see
+        // `upload_speed`): a worker between two jobs at this very moment does
+        // not drop to 0.
+        let rates = self.upload_rates_in(&c, now)?;
 
         // Workers: grouping keys, totals, ranking and who is online.
         struct W {
@@ -1344,7 +1369,8 @@ impl Store {
         }
 
         // Uploads in progress, with the speed measured between heartbeats
-        // (a figure older than three heartbeats no longer counts).
+        // (a figure older than three heartbeats no longer counts); replaced
+        // below by each worker's average across jobs when it has one.
         let fresh_after = now - 3 * self.settings.heartbeat_secs as i64;
         #[derive(Default)]
         struct WorkerUploads {
@@ -1368,7 +1394,6 @@ impl Store {
                 let assigned_at: i64 = r.get(6)?;
                 let fresh = last_hb.is_some_and(|t| t >= fresh_after);
                 let bps = if fresh { to_u64(r.get(1)?) } else { 0 };
-                network_bps = network_bps.saturating_add(bps);
                 let e = uploads.entry(worker).or_default();
                 e.bps = e.bps.saturating_add(bps);
                 if last_hb.is_none() && assigned_at >= fresh_after {
@@ -1412,8 +1437,14 @@ impl Store {
                 && w.last_upload_bps_at.is_some_and(|t| t >= fresh_after)
             {
                 bps = w.last_upload_bps;
-                network_bps = network_bps.saturating_add(bps);
             }
+            // The average across jobs when the worker has one; the figure of
+            // its last heartbeats otherwise (reports from before the average
+            // existed).
+            if let Some(avg) = rates.get(&w.id) {
+                bps = to_u64(*avg);
+            }
+            network_bps = network_bps.saturating_add(bps);
             let (e, all_ups) = online.entry(online_key).or_insert_with(|| {
                 (
                     OnlineCollaborator {
@@ -2182,15 +2213,21 @@ impl Store {
 
     pub fn list_workers(&self, now: i64, offline_after: i64) -> Result<Vec<WorkerRow>, StoreError> {
         let c = self.conn.lock().unwrap();
+        let rates = self.upload_rates_in(&c, now)?;
         let mut st = c.prepare(
             "SELECT id, name, platform, app_version, status, status_detail, revoked, last_seen, created_at,
-                    bytes_downloaded, bytes_uploaded, jobs_completed, jobs_failed, nick FROM workers ORDER BY created_at",
+                    bytes_downloaded, bytes_uploaded, jobs_completed, jobs_failed, nick,
+                    peak_upload_bps, peak_upload_bps_at FROM workers ORDER BY created_at",
         )?;
         let rows = st.query_map([], |r| {
             let last_seen: i64 = r.get(7)?;
             let status: String = r.get(4)?;
+            let id: String = r.get(0)?;
             Ok(WorkerRow {
-                id: r.get(0)?,
+                upload_bps_avg: rates.get(&id).copied().unwrap_or(0),
+                peak_upload_bps: r.get(14)?,
+                peak_upload_bps_at: r.get(15)?,
+                id,
                 name: r.get(1)?,
                 platform: r.get(2)?,
                 app_version: r.get(3)?,
@@ -2644,6 +2681,14 @@ impl Store {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = Self::check_lease(&tx, worker_id, assignment_id, lease_token, now)?;
         let expires = now + self.settings.lease_secs;
+        Self::record_upload_sample(
+            &self.settings,
+            &tx,
+            worker_id,
+            assignment_id,
+            saturating_i64(p.bytes_uploaded),
+            now,
+        )?;
         // Upload speed since the previous heartbeat (or since the assignment
         // started). Same second: keep the last figure; the counter went back
         // (the worker restarted the file), or a heartbeat but no counter yet
@@ -3372,6 +3417,14 @@ impl Store {
             )?;
             }
             let uploaded_i64 = saturating_i64(req.bytes_uploaded);
+            Self::record_upload_sample(
+                &self.settings,
+                &tx,
+                worker_id,
+                &req.assignment_id,
+                uploaded_i64,
+                now,
+            )?;
             tx.execute(
                 "UPDATE assignments
                  SET state = 'completed',

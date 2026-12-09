@@ -1192,6 +1192,9 @@ async fn home(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
                     .0,
                 )?;
                 let upload_bps: i64 = s.worker_activity(n)?.values().map(|a| a.upload_bps).sum();
+                // Across jobs, over the last minutes: not hidden by a worker
+                // that is between two jobs at this very moment.
+                let upload_bps_avg: i64 = s.worker_upload_rates(n)?.values().sum();
                 let replica = s.replica_stats(n)?;
                 let spools = s.replica_spools(n)?;
                 Ok(serde_json::json!({
@@ -1200,6 +1203,7 @@ async fn home(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
                     "spools": spools,
                     "published_today": s.published_since(day_start)?,
                     "upload_bps": upload_bps,
+                    "upload_bps_avg": upload_bps_avg,
                     "recent": recent,
                     "active": active,
                 }))

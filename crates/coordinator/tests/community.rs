@@ -206,8 +206,9 @@ fn collaborators_speed_titles_ranking_and_catalog() {
     let snap = s.community(now, OFFLINE).unwrap();
     let c = snap.view(&x2);
     assert!(c.enabled);
-    // network speed: 1 000 + 100 B/s
-    assert_eq!(c.upload_bytes_per_sec, 1_100);
+    // network speed, each computer's average since it started uploading:
+    // 25 000 B in 30 s (833) + 2 500 B in 25 s (100)
+    assert_eq!(c.upload_bytes_per_sec, 933);
     assert_eq!(c.total_bytes_uploaded, 13_000);
     assert_eq!(c.total_jobs_completed, 2);
     assert_eq!(
@@ -222,7 +223,7 @@ fn collaborators_speed_titles_ranking_and_catalog() {
     let me = &c.online[0];
     assert!(me.you, "both of Zeta's computers are the requester");
     assert_eq!(me.status, "transferring");
-    assert_eq!(me.upload_bytes_per_sec, 1_100);
+    assert_eq!(me.upload_bytes_per_sec, 933);
     assert_eq!(me.uploads.len(), 2);
     assert_eq!(
         me.uploads[0].title.as_deref(),
@@ -299,26 +300,34 @@ fn speed_figures_go_stale_and_survive_restarts() {
         s.community(T0 + 31, OFFLINE).unwrap().upload_bytes_per_sec,
         1_000
     );
-    // two heartbeats in the same second keep the last figure
+    // two heartbeats in the same second: the bytes of the second one count
     beat(&s, &w, &a, progress(100_000, 0, 31_000), None, T0 + 30);
     assert_eq!(
         s.community(T0 + 31, OFFLINE).unwrap().upload_bytes_per_sec,
-        1_000
+        1_033
     );
-    // the worker restarted the file: the counter went back → unknown (0)
+    // the worker restarted the file: the counter went back, nothing counted
     beat(&s, &w, &a, progress(100_000, 0, 500), None, T0 + 60);
     assert_eq!(
         s.community(T0 + 61, OFFLINE).unwrap().upload_bytes_per_sec,
-        0
+        1_033
     );
+    // 6 000 more bytes: 37 000 B over the 90 s since the claim
     beat(&s, &w, &a, progress(100_000, 0, 6_500), None, T0 + 90);
     assert_eq!(
         s.community(T0 + 91, OFFLINE).unwrap().upload_bytes_per_sec,
-        200
+        411
     );
-    // no heartbeat for more than three intervals (3 × 30 s): not counted
+    // no heartbeat for more than two intervals: the average falls…
     assert_eq!(
         s.community(T0 + 90 + 91, OFFLINE)
+            .unwrap()
+            .upload_bytes_per_sec,
+        37_000 / 121
+    );
+    // …and is 0 once the window holds no report
+    assert_eq!(
+        s.community(T0 + 90 + SPEED_WINDOW_SECS, OFFLINE)
             .unwrap()
             .upload_bytes_per_sec,
         0
@@ -575,8 +584,8 @@ fn worker_version_follows_updates() {
 }
 
 /// Fast small files that complete before the first heartbeat still record
-/// their upload speed and carry it over while the worker starts the next job,
-/// without inflating speed when idle or stuck.
+/// their upload speed, which stays while the worker is between jobs and
+/// falls when it stops reporting.
 #[test]
 fn small_file_speed_carries_over_without_inflating_idle_or_stuck() {
     let s = store();
@@ -596,10 +605,10 @@ fn small_file_speed_carries_over_without_inflating_idle_or_stuck() {
         T0 + 15,
     );
 
-    // While idle (no active job), reported speed must be 0.
+    // Between two jobs the worker keeps the speed it was uploading at.
     let idle = s.community(T0 + 16, OFFLINE).unwrap().view(&w);
-    assert_eq!(idle.upload_bytes_per_sec, 0);
-    assert_eq!(idle.online[0].upload_bytes_per_sec, 0);
+    assert_eq!(idle.upload_bytes_per_sec, 40_000_000);
+    assert_eq!(idle.online[0].upload_bytes_per_sec, 40_000_000);
 
     // Immediately claims job 2: before its first heartbeat, carried-over speed applies.
     let a2 = claim(&s, &w, T0 + 16);
@@ -607,12 +616,19 @@ fn small_file_speed_carries_over_without_inflating_idle_or_stuck() {
     assert_eq!(carried.upload_bytes_per_sec, 40_000_000);
     assert_eq!(carried.online[0].upload_bytes_per_sec, 40_000_000);
 
-    // If job 2 goes stale past 3 * heartbeat_secs (90s) without a heartbeat, speed drops to 0.
+    // If job 2 sends no heartbeat, the figure falls as time passes (held for
+    // two heartbeats, 60 s, after the last report)…
     let stale = s.community(T0 + 16 + 91, OFFLINE).unwrap().view(&w);
-    assert_eq!(stale.upload_bytes_per_sec, 0);
-    assert_eq!(stale.online[0].upload_bytes_per_sec, 0);
+    assert_eq!(stale.upload_bytes_per_sec, 600_000_000 / 47);
+    assert_eq!(stale.online[0].upload_bytes_per_sec, 600_000_000 / 47);
+    // …and is 0 once the window holds no report.
+    let gone = s
+        .community(T0 + 15 + SPEED_WINDOW_SECS, OFFLINE)
+        .unwrap()
+        .view(&w);
+    assert_eq!(gone.upload_bytes_per_sec, 0);
 
-    // Once job 2 sends a real heartbeat, its live speed takes precedence.
+    // Job 2's heartbeat joins the average: 800 MB over 26 s.
     beat(
         &s,
         &w,
@@ -622,6 +638,6 @@ fn small_file_speed_carries_over_without_inflating_idle_or_stuck() {
         T0 + 26,
     );
     let live = s.community(T0 + 26, OFFLINE).unwrap().view(&w);
-    assert_eq!(live.upload_bytes_per_sec, 20_000_000);
-    assert_eq!(live.online[0].upload_bytes_per_sec, 20_000_000);
+    assert_eq!(live.upload_bytes_per_sec, 800_000_000 / 26);
+    assert_eq!(live.online[0].upload_bytes_per_sec, 800_000_000 / 26);
 }

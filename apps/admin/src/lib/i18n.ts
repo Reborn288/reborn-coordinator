@@ -12,7 +12,7 @@ const es = {
   },
   home: {
     queued: "En cola", uploading: "Subiendo ahora", today: "Publicados hoy", people: "Colaboradores conectados",
-    queuedHint: "{{failed}} fallidos", uploadingHint: "{{speed}} en total", todayHint: "{{total}} en el catálogo", peopleHint: "de {{total}} registrados",
+    queuedHint: "{{failed}} fallidos", uploadingHint: "{{speed}} en total", uploadingAvgHint: "{{speed}} de media (5 min) · {{now}} ahora", todayHint: "{{total}} en el catálogo", peopleHint: "de {{total}} registrados",
     nowTitle: "Subiendo ahora", nowEmpty: "Nadie está subiendo nada en este momento.", recentTitle: "Publicado recientemente", recentEmpty: "Aún no se ha publicado nada.",
     queue: "Cola", queueHint: "Pausar detiene las asignaciones nuevas; lo que ya se está subiendo termina.", seeAll: "Ver todo",
     totals: "Totales", uploaded: "Publicado", downloaded: "Descargado", reused: "Reutilizado", review: "Por revisar",
@@ -69,7 +69,7 @@ const es = {
   workers: {
     enroll: "Incorporar un worker", label: "Nombre/etiqueta", hours: "Validez (horas)", create: "Generar token",
     tokenOnce: "Cópialo ahora: no se volverá a mostrar. Caduca en {{hours}} h y sólo sirve una vez.",
-    invite: "Invitar colaborador", uploadingNow: "Subiendo", idle: "Sin trabajo ahora", speed: "Velocidad", totals: "{{done}} publicados · {{failed}} fallidos · {{up}} subidos", device: "Equipo", anonymous: "Sin apodo", seen: "visto {{when}}",
+    invite: "Invitar colaborador", uploadingNow: "Subiendo", idle: "Sin trabajo ahora", speed: "Velocidad", speedAvg: "media 5 min · ahora {{now}}", speedPeak: "máx. {{speed}} · {{when}}", totals: "{{done}} publicados · {{failed}} fallidos · {{up}} subidos", device: "Equipo", anonymous: "Sin apodo", seen: "visto {{when}}",
     name: "Nombre", status: "Estado", lastSeen: "Última conexión", done: "Completados", revoke: "Revocar", revoked: "Revocado", outdated: "Obsoleto (< v{{min}})", outdatedNotice_one: "{{count}} colaborador conectado usa una versión anterior a v{{min}} y no recibirá trabajos hasta actualizar.", outdatedNotice_other: "{{count}} colaboradores conectados usan una versión anterior a v{{min}} y no recibirán trabajos hasta actualizar.", empty: "Aún no hay workers.", nick: "Apodo: {{nick}}",
     confirmRevoke: "¿Revocar este worker? Perderá el acceso y su trabajo activo volverá a la cola.",
   },
@@ -138,7 +138,7 @@ const en: typeof es = {
   },
   home: {
     queued: "Queued", uploading: "Uploading now", today: "Published today", people: "Collaborators online",
-    queuedHint: "{{failed}} failed", uploadingHint: "{{speed}} in total", todayHint: "{{total}} in the catalog", peopleHint: "of {{total}} registered",
+    queuedHint: "{{failed}} failed", uploadingHint: "{{speed}} in total", uploadingAvgHint: "{{speed}} average (5 min) · {{now}} now", todayHint: "{{total}} in the catalog", peopleHint: "of {{total}} registered",
     nowTitle: "Uploading now", nowEmpty: "Nobody is uploading right now.", recentTitle: "Recently published", recentEmpty: "Nothing has been published yet.",
     queue: "Queue", queueHint: "Pausing stops new assignments; uploads in progress finish.", seeAll: "See all",
     totals: "Totals", uploaded: "Published", downloaded: "Downloaded", reused: "Reused", review: "To review",
@@ -195,7 +195,7 @@ const en: typeof es = {
   workers: {
     enroll: "Enroll a worker", label: "Name/label", hours: "Valid for (hours)", create: "Create token",
     tokenOnce: "Copy it now: it will not be shown again. Expires in {{hours}} h and works once.",
-    invite: "Invite a collaborator", uploadingNow: "Uploading", idle: "No job right now", speed: "Speed", totals: "{{done}} published · {{failed}} failed · {{up}} uploaded", device: "Computer", anonymous: "No nick", seen: "seen {{when}}",
+    invite: "Invite a collaborator", uploadingNow: "Uploading", idle: "No job right now", speed: "Speed", speedAvg: "5 min average · now {{now}}", speedPeak: "peak {{speed}} · {{when}}", totals: "{{done}} published · {{failed}} failed · {{up}} uploaded", device: "Computer", anonymous: "No nick", seen: "seen {{when}}",
     name: "Name", status: "Status", lastSeen: "Last seen", done: "Completed", revoke: "Revoke", revoked: "Revoked", outdated: "Outdated (< v{{min}})", outdatedNotice_one: "{{count}} online collaborator is below v{{min}} and will not receive jobs until updated.", outdatedNotice_other: "{{count}} online collaborators are below v{{min}} and will not receive jobs until updated.", empty: "No workers yet.", nick: "Nick: {{nick}}",
     confirmRevoke: "Revoke this worker? It loses access and its active job goes back to the queue.",
   },

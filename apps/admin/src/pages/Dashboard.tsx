@@ -23,7 +23,11 @@ export default function Dashboard({ go }: { go: (t: Tab) => void }) {
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Kpi icon={Hourglass} tone="warn" label={t("home.queued")} value={s.jobs_pending.toLocaleString(i18n.language)} hint={t("home.queuedHint", { failed: s.jobs_failed })} />
-        <Kpi icon={CloudUpload} tone="info" label={t("home.uploading")} value={s.jobs_active} hint={t("home.uploadingHint", { speed: formatSpeed(h.upload_bps) })} />
+        <Kpi icon={CloudUpload} tone="info" label={t("home.uploading")} value={s.jobs_active} hint={
+            h.upload_bps_avg === undefined
+              ? t("home.uploadingHint", { speed: formatSpeed(h.upload_bps) })
+              : t("home.uploadingAvgHint", { speed: formatSpeed(h.upload_bps_avg), now: formatSpeed(h.upload_bps) })
+          } />
         <Kpi icon={CircleCheck} tone="good" label={t("home.today")} value={h.published_today} hint={t("home.todayHint", { total: s.files_processed })} />
         <Kpi icon={Users} tone="accent" label={t("home.people")} value={s.workers_connected} hint={t("home.peopleHint", { total: s.workers_registered })} />
       </div>
