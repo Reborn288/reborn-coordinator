@@ -1707,16 +1707,25 @@ fn catalog_db(path: &std::path::Path, films: &[(i64, &str, &str)], series: &[(i6
     let c = rusqlite::Connection::open(path).unwrap();
     c.execute_batch(
         "CREATE TABLE pelis (tmdb INTEGER NOT NULL UNIQUE, titulo TEXT NOT NULL DEFAULT '', fecha TEXT,
-                             genero TEXT, categoria TEXT NOT NULL DEFAULT 'Película');
+                             genero TEXT, categoria TEXT NOT NULL DEFAULT 'Película', plot TEXT, poster TEXT);
          CREATE TABLE series (tmdb INTEGER NOT NULL UNIQUE, titulo TEXT NOT NULL DEFAULT '', fecha TEXT,
-                              genero TEXT, categoria TEXT NOT NULL DEFAULT 'General');",
+                              genero TEXT, categoria TEXT NOT NULL DEFAULT 'General', plot TEXT, poster TEXT);",
     )
     .unwrap();
     for (table, rows) in [("pelis", films), ("series", series)] {
         for (id, date, genres) in rows {
             c.execute(
-                &format!("INSERT INTO {table} (tmdb, fecha, genero) VALUES (?1, ?2, ?3)"),
-                rusqlite::params![id, date, genres],
+                &format!(
+                    "INSERT INTO {table} (tmdb, fecha, genero, titulo, poster)
+                     VALUES (?1, ?2, ?3, ?4, ?5)"
+                ),
+                rusqlite::params![
+                    id,
+                    date,
+                    genres,
+                    format!("Film {id}"),
+                    format!("/p{id}.jpg")
+                ],
             )
             .unwrap();
         }
@@ -1916,4 +1925,74 @@ fn films_marked_down_go_back_to_the_queue() {
     // the same account gets it again at once: its down report is gone
     let a = s.claim(&w, T0 + 11).unwrap().unwrap().assignment;
     assert_eq!(a.job_id, film.id);
+}
+
+#[test]
+fn titles_tmdb_does_not_know_go_last() {
+    use reborn_coordinator::media::Kind;
+    use reborn_coordinator::tmdb::{Fetched, Wanted};
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    s.set_setting(KEY_DISPATCH_MIX, Some("1:0")).unwrap();
+    s.import_typed(
+        "1,https://hoster.example/old-unknown,0,1080p,spa\n2,https://hoster.example/known,0,1080p,spa\n\
+         3,https://hoster.example/later-unknown,0,1080p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    // TMDB already said it does not know film 1; film 3 is found unknown later
+    s.tmdb_save(
+        Wanted::Title {
+            kind: Kind::Movie,
+            id: 1,
+        },
+        Fetched::NotFound,
+        T0,
+    )
+    .unwrap();
+    let catalog = dir.path().join("catalog.db");
+    catalog_db(
+        &catalog,
+        &[
+            (1, "1913-01-01", "Drama"),
+            (2, "2001-01-01", "Drama"),
+            (3, "1950-01-01", "Drama"),
+        ],
+        &[],
+    );
+    s.import_catalog_meta(&catalog, T0).unwrap();
+    s.tmdb_save(
+        Wanted::Title {
+            kind: Kind::Movie,
+            id: 3,
+        },
+        Fetched::NotFound,
+        T0,
+    )
+    .unwrap();
+    // TMDB has nothing for it: the panel shows the catalog's title and poster
+    let view = s.tmdb_views([(Kind::Movie, 1, None, None)]).unwrap();
+    let view = &view[&(Kind::Movie, 1, None, None)];
+    assert_eq!(view.status, "not_found");
+    assert_eq!(view.title.as_deref(), Some("Film 1"));
+    assert_eq!(view.year, Some(1913));
+    assert_eq!(
+        view.poster.as_deref().map(|p| p.ends_with("/p1.jpg")),
+        Some(true)
+    );
+    let mut order = Vec::new();
+    for i in 0..3 {
+        let (w, _) = worker(&s, &format!("w{i}"));
+        let c = s.claim(&w, T0 + 1 + i).unwrap().unwrap();
+        order.push(s.job(&c.assignment.job_id).unwrap().link);
+    }
+    assert_eq!(
+        order,
+        [
+            "https://hoster.example/known",
+            "https://hoster.example/old-unknown",
+            "https://hoster.example/later-unknown",
+        ]
+    );
 }

@@ -570,6 +570,103 @@ BEGIN
      WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND dispatch_date IS NOT NEW.release_date;
 END;
 "#,
+    // Catalog title, synopsis and poster: shown when TMDB does not know an
+    // id (the catalog's own series). Those titles (`not_found`) go last in
+    // their kind whatever date the catalog gives them. One expression
+    // decides a job's `dispatch_date` in every trigger.
+    r#"
+ALTER TABLE content_meta ADD COLUMN title TEXT;
+ALTER TABLE content_meta ADD COLUMN overview TEXT;
+ALTER TABLE content_meta ADD COLUMN poster_path TEXT;
+DROP TRIGGER jobs_dispatch_insert;
+DROP TRIGGER jobs_dispatch_media;
+DROP TRIGGER content_meta_dispatch_insert;
+DROP TRIGGER content_meta_dispatch_update;
+DROP TRIGGER tmdb_meta_dispatch;
+UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END
+ WHERE kind IS NOT NULL AND tmdb_id IS NOT NULL;
+CREATE TRIGGER jobs_dispatch_insert AFTER INSERT ON jobs
+WHEN NEW.kind IS NOT NULL AND NEW.tmdb_id IS NOT NULL
+BEGIN
+    UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END WHERE id = NEW.id;
+END;
+CREATE TRIGGER jobs_dispatch_media AFTER UPDATE OF kind, tmdb_id ON jobs
+BEGIN
+    UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END WHERE id = NEW.id;
+END;
+CREATE TRIGGER content_meta_dispatch_insert AFTER INSERT ON content_meta
+BEGIN
+    UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id;
+END;
+CREATE TRIGGER content_meta_dispatch_update AFTER UPDATE OF release_date ON content_meta
+BEGIN
+    UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id;
+END;
+CREATE TRIGGER tmdb_meta_dispatch AFTER INSERT ON tmdb_meta
+BEGIN
+    UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id;
+END;
+CREATE TRIGGER tmdb_meta_dispatch_update AFTER UPDATE OF status, release_date ON tmdb_meta
+BEGIN
+    UPDATE jobs SET dispatch_date = CASE WHEN EXISTS (SELECT 1 FROM tmdb_meta t
+                   WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'not_found')
+     THEN '9999-12-31'
+     ELSE COALESCE(
+        (SELECT NULLIF(m.release_date, '') FROM content_meta m
+          WHERE m.kind = jobs.kind AND m.tmdb_id = jobs.tmdb_id),
+        (SELECT NULLIF(t.release_date, '') FROM tmdb_meta t
+          WHERE t.kind = jobs.kind AND t.tmdb_id = jobs.tmdb_id AND t.status = 'ok'),
+        '9999-12-31') END WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id;
+END;
+"#,
 ];
 
 mod catalog_titles;

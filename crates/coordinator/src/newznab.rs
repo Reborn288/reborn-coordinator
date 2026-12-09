@@ -384,6 +384,10 @@ pub fn results_xml(base: &str, items: &[PublicItem], offset: i64, total: i64) ->
         }
         attr("size", &i.size.to_string());
         attr("tmdbid", &i.tmdb_id.to_string());
+        if let Some(src) = &i.meta_source {
+            // `catalog`: TMDB does not know this id; the title is ours
+            attr("metasource", src);
+        }
         if let Some(s) = i.season {
             attr("season", &format!("S{s:02}"));
         }
@@ -444,6 +448,7 @@ mod tests {
             title: Some("W.I.T.C.H. & co".into()),
             year: Some(2004),
             episode_name: Some("A <b> name".into()),
+            meta_source: Some("catalog".into()),
             hdr: None,
             video: None,
             audio_codecs: None,
@@ -579,6 +584,7 @@ mod tests {
         assert!(x.contains("<newznab:response offset=\"0\" total=\"1\"/>"));
         assert!(x.contains("url=\"https://h.example/api?t=get&amp;id=abc234\""));
         assert!(x.contains("<newznab:attr name=\"tmdbid\" value=\"137\"/>"));
+        assert!(x.contains("<newznab:attr name=\"metasource\" value=\"catalog\"/>"));
         assert!(x.contains("<newznab:attr name=\"season\" value=\"S02\"/>"));
         assert!(x.contains("<newznab:attr name=\"episode\" value=\"E08\"/>"));
         assert!(x.contains("<newznab:attr name=\"category\" value=\"5040\"/>"));

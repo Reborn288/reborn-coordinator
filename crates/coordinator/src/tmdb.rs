@@ -141,7 +141,7 @@ pub fn poster_url(path: &str) -> String {
     format!("{POSTER_BASE}{path}")
 }
 
-fn clean_text(s: &str, max: usize) -> Option<String> {
+pub(crate) fn clean_text(s: &str, max: usize) -> Option<String> {
     let s: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

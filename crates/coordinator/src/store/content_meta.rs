@@ -8,6 +8,7 @@
 
 use super::{Store, StoreError};
 use crate::media::Kind;
+use crate::tmdb::{clean_poster_path, clean_text};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -121,14 +122,37 @@ pub struct UnavailableReset {
     pub applied: bool,
 }
 
-/// One catalog row: TMDB id, date, `#`-separated genres, category.
-type CatalogRow = (i64, Option<String>, Option<String>, Option<String>);
+/// One catalog row.
+struct CatalogRow {
+    tmdb: i64,
+    date: Option<String>,
+    /// `#`-separated Spanish names.
+    genres: Option<String>,
+    category: Option<String>,
+    title: Option<String>,
+    overview: Option<String>,
+    poster: Option<String>,
+}
+
+/// Longest catalog title and synopsis kept (characters).
+const MAX_TITLE: usize = 200;
+const MAX_OVERVIEW: usize = 2_000;
 
 fn read_catalog(src: &Connection, table: &str) -> Result<Vec<CatalogRow>, StoreError> {
     let mut st = src.prepare(&format!(
-        "SELECT tmdb, fecha, genero, categoria FROM {table} WHERE tmdb IS NOT NULL"
+        "SELECT tmdb, fecha, genero, categoria, titulo, plot, poster FROM {table} WHERE tmdb IS NOT NULL"
     ))?;
-    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let rows = st.query_map([], |r| {
+        Ok(CatalogRow {
+            tmdb: r.get(0)?,
+            date: r.get(1)?,
+            genres: r.get(2)?,
+            category: r.get(3)?,
+            title: r.get(4)?,
+            overview: r.get(5)?,
+            poster: r.get(6)?,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -156,11 +180,15 @@ impl Store {
         let tx = c.transaction()?;
         {
             let mut upsert = tx.prepare(
-                "INSERT INTO content_meta (kind, tmdb_id, release_date, category, source, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'catalog', ?5)
+                "INSERT INTO content_meta (kind, tmdb_id, release_date, category, title, overview,
+                                           poster_path, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'catalog', ?8)
                  ON CONFLICT (kind, tmdb_id) DO UPDATE SET
                     release_date = COALESCE(excluded.release_date, content_meta.release_date),
                     category = COALESCE(excluded.category, content_meta.category),
+                    title = COALESCE(excluded.title, content_meta.title),
+                    overview = COALESCE(excluded.overview, content_meta.overview),
+                    poster_path = COALESCE(excluded.poster_path, content_meta.poster_path),
                     source = excluded.source, updated_at = excluded.updated_at",
             )?;
             let mut clear =
@@ -169,15 +197,35 @@ impl Store {
                 "INSERT OR IGNORE INTO content_genres (kind, tmdb_id, genre_id) VALUES (?1, ?2, ?3)",
             )?;
             for (kind, rows) in &sets {
-                for (tmdb, date, genres, category) in rows {
-                    let date = date.as_deref().and_then(clean_date);
+                for row in rows {
+                    let tmdb = row.tmdb;
+                    let date = row.date.as_deref().and_then(clean_date);
                     if date.is_none() {
                         report.without_date += 1;
                     }
-                    let category = category.as_deref().map(str::trim).filter(|c| !c.is_empty());
-                    upsert.execute(params![kind.as_str(), tmdb, date, category, now])?;
+                    let category = row.category.as_deref().and_then(|c| clean_text(c, 50));
+                    let title = row.title.as_deref().and_then(|t| clean_text(t, MAX_TITLE));
+                    let overview = row
+                        .overview
+                        .as_deref()
+                        .and_then(|t| clean_text(t, MAX_OVERVIEW));
+                    // only TMDB image paths: the panel turns them into URLs
+                    let poster = row
+                        .poster
+                        .as_deref()
+                        .and_then(|p| clean_poster_path(p.trim()));
+                    upsert.execute(params![
+                        kind.as_str(),
+                        tmdb,
+                        date,
+                        category,
+                        title,
+                        overview,
+                        poster,
+                        now
+                    ])?;
                     clear.execute(params![kind.as_str(), tmdb])?;
-                    for name in genres.as_deref().unwrap_or("").split('#') {
+                    for name in row.genres.as_deref().unwrap_or("").split('#') {
                         let name = name.trim();
                         if name.is_empty() {
                             continue;

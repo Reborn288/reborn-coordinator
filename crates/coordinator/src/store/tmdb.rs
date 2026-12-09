@@ -216,6 +216,11 @@ impl Store {
         let mut ep = c.prepare_cached(
             "SELECT status, name FROM tmdb_episode WHERE tmdb_id = ?1 AND season = ?2 AND episode = ?3",
         )?;
+        // the catalog's own data when TMDB has none (e.g. ids it does not know)
+        let mut catalog = c.prepare_cached(
+            "SELECT title, CAST(substr(release_date, 1, 4) AS INTEGER), overview, poster_path
+             FROM content_meta WHERE kind = ?1 AND tmdb_id = ?2",
+        )?;
         let mut out = HashMap::new();
         for key in keys {
             if out.contains_key(&key) {
@@ -238,6 +243,23 @@ impl Store {
                     status: "pending".into(),
                     ..Default::default()
                 });
+            if v.title.is_none()
+                && let Some((t, y, o, p)) = catalog
+                    .query_row(params![kind.as_str(), id], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<i32>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })
+                    .optional()?
+            {
+                v.title = t;
+                v.year = v.year.or(y.filter(|y| *y > 0));
+                v.overview = v.overview.or(o);
+                v.poster = v.poster.or_else(|| p.map(|p| poster_url(&p)));
+            }
             if let (Kind::Series, Some(s), Some(e)) = (kind, season, episode) {
                 v.episode_name = ep
                     .query_row(params![id, s, e], |r| {

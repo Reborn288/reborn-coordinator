@@ -1857,6 +1857,8 @@ async fn public_catalog_list(
                         "release_date": e.release_date,
                         "added_at": e.added_at,
                         "nzbs": e.nzbs,
+                        // "catalog": TMDB does not know this id (our own title)
+                        "meta_source": e.meta_source,
                     });
                     if kind == Kind::Series {
                         v["season"] = e.season.into();

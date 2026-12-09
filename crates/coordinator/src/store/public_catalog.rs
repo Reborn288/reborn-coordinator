@@ -30,10 +30,14 @@ pub struct PublicItem {
     pub audio: Option<String>,
     pub size: i64,
     pub published_at: i64,
-    /// From the TMDB cache, when already fetched.
+    /// From the TMDB cache, when already fetched; else from the imported
+    /// catalog (see `meta_source`).
     pub title: Option<String>,
     pub year: Option<i64>,
     pub episode_name: Option<String>,
+    /// Where `title`/`year` come from: `tmdb`, or `catalog` when TMDB does
+    /// not know the id (the catalog's own titles). `None` = no data yet.
+    pub meta_source: Option<String>,
     /// HDR formats, e.g. `DV HDR10+` (from the file's headers, else its name).
     pub hdr: Option<String>,
     /// Video codec, e.g. `h265`.
@@ -207,7 +211,7 @@ impl Store {
             args.push(Value::Integer(e));
         }
         if let Some(t) = q.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            filters.push("m.title LIKE ? ESCAPE '\\'");
+            filters.push("COALESCE(m.title, cm.title) LIKE ? ESCAPE '\\'");
             args.push(Value::Text(like_escape(t)));
         }
         let c = self.conn.lock().unwrap();
@@ -220,6 +224,7 @@ impl Store {
             "FROM catalog_files c
              JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
              LEFT JOIN tmdb_meta m ON m.kind = c.kind AND m.tmdb_id = c.tmdb_id AND m.status = 'ok'
+             LEFT JOIN content_meta cm ON cm.kind = c.kind AND cm.tmdb_id = c.tmdb_id
              LEFT JOIN tmdb_episode e ON c.kind = 'series' AND e.tmdb_id = c.tmdb_id
                   AND e.season = c.season AND e.episode = c.episode AND e.status = 'ok'
              WHERE {}",
@@ -235,8 +240,10 @@ impl Store {
         page.push(Value::Integer(q.offset.max(0)));
         let mut st = c.prepare(&format!(
             "SELECT c.nzb_id, c.kind, c.tmdb_id, c.season, c.episode, c.quality, c.audio,
-                    SUM(c.size), MAX(c.published_at), m.title, m.year, e.name,
-                    MAX(c.media_info_json), MAX(c.original_name)
+                    SUM(c.size), MAX(c.published_at), COALESCE(m.title, cm.title),
+                    COALESCE(m.year, CAST(substr(cm.release_date, 1, 4) AS INTEGER)), e.name,
+                    MAX(c.media_info_json), MAX(c.original_name),
+                    CASE WHEN m.title IS NOT NULL THEN 'tmdb' WHEN cm.title IS NOT NULL THEN 'catalog' END
              {from}
              GROUP BY c.nzb_id
              ORDER BY MAX(c.published_at) DESC, c.nzb_id
@@ -260,6 +267,7 @@ impl Store {
                         title: r.get(9)?,
                         year: r.get(10)?,
                         episode_name: r.get(11)?,
+                        meta_source: r.get(14)?,
                         hdr: None,
                         video: None,
                         audio_codecs: None,

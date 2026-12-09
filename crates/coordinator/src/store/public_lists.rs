@@ -61,7 +61,8 @@ pub struct ListQuery {
 pub struct ListEntry {
     pub kind: Kind,
     pub tmdb_id: i64,
-    /// From the TMDB cache, when already fetched.
+    /// From the TMDB cache, when already fetched; else from the imported
+    /// catalog (see `meta_source`).
     pub title: Option<String>,
     pub year: Option<i64>,
     pub overview: Option<String>,
@@ -80,6 +81,9 @@ pub struct ListEntry {
     pub nzbs: i64,
     /// Downloads over the last [`POPULAR_DAYS`] days (`popular` only).
     pub grabs: Option<i64>,
+    /// Where title, year, overview, poster and date come from: `tmdb`, or
+    /// `catalog` when TMDB does not know the id. `None` = no data yet.
+    pub meta_source: Option<String>,
 }
 
 /// UTC day number of a unix time.
@@ -172,10 +176,14 @@ impl Store {
         };
         let body = format!(
             "WITH {visible}{extra}
-             SELECT t.tmdb_id, m.title, m.year, m.overview, m.poster_path, m.release_date,
-                    p.season, p.episode, e.name, e.air_date, t.added_at, t.nzbs, {grabs_col}
+             SELECT t.tmdb_id, COALESCE(m.title, cm.title), COALESCE(m.year, CAST(substr(cm.release_date, 1, 4) AS INTEGER)),
+                    COALESCE(m.overview, cm.overview), COALESCE(m.poster_path, cm.poster_path),
+                    COALESCE(m.release_date, cm.release_date),
+                    p.season, p.episode, e.name, e.air_date, t.added_at, t.nzbs, {grabs_col},
+                    CASE WHEN m.title IS NOT NULL THEN 'tmdb' WHEN cm.title IS NOT NULL THEN 'catalog' END
              FROM t JOIN {pick}
              LEFT JOIN tmdb_meta m ON m.kind = ?1 AND m.tmdb_id = t.tmdb_id AND m.status = 'ok'
+             LEFT JOIN content_meta cm ON cm.kind = ?1 AND cm.tmdb_id = t.tmdb_id
              LEFT JOIN tmdb_episode e ON ?1 = 'series' AND e.tmdb_id = t.tmdb_id
                   AND e.season = p.season AND e.episode = p.episode AND e.status = 'ok'
              -- every list binds today's day number (?2), even when unused
@@ -209,6 +217,7 @@ impl Store {
                     added_at: r.get(10)?,
                     nzbs: r.get(11)?,
                     grabs: r.get(12)?,
+                    meta_source: r.get(13)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
