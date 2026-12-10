@@ -667,6 +667,24 @@ BEGIN
         '9999-12-31') END WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id;
 END;
 "#,
+    // Quality as a dispatch tie-break after the release date (and season and
+    // episode): 1080p first, then from best to worst (8K, Dolby Vision, 4K
+    // HDR10+, 4K HDR, 4K, HD, SD), unknown labels last. Virtual column, so
+    // it follows `quality` with no triggers; the dispatch index gains it.
+    r#"
+ALTER TABLE jobs ADD COLUMN quality_rank INTEGER GENERATED ALWAYS AS (CASE
+    WHEN quality LIKE '1080%' THEN 0
+    WHEN quality LIKE '8K%' THEN 1
+    WHEN quality LIKE 'DV%' THEN 2
+    WHEN quality LIKE '4K%HDR10+%' THEN 3
+    WHEN quality LIKE '4K%HDR%' THEN 4
+    WHEN quality LIKE '4K%' THEN 5
+    WHEN quality LIKE 'HD%' OR quality LIKE '720%' THEN 6
+    WHEN quality LIKE 'SD%' THEN 7
+    ELSE 8 END) VIRTUAL;
+DROP INDEX jobs_dispatch;
+CREATE INDEX jobs_dispatch ON jobs(state, kind, priority DESC, dispatch_date, season, episode, quality_rank, created_at);
+"#,
 ];
 
 mod catalog_titles;
@@ -2503,7 +2521,7 @@ impl Store {
                             "AND kind IS NULL",
                         ]
                     },
-                    "priority DESC, dispatch_date, season, episode, created_at",
+                    "priority DESC, dispatch_date, season, episode, quality_rank, created_at",
                 )
             }
         };

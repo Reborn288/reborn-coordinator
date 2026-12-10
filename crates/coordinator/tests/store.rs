@@ -1793,6 +1793,70 @@ fn films_and_episodes_alternate_oldest_release_first() {
 }
 
 #[test]
+fn same_date_goes_1080p_first_then_best_to_worst_quality() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // queued worst first, so the age in the queue cannot explain the order
+    let qualities = [
+        "weird",
+        "SD",
+        "HD",
+        "4K",
+        "4K HDR10",
+        "4K HDR10+",
+        "DV HDR10",
+        "8K HDR10",
+        "1080p (R)",
+    ];
+    for (i, q) in qualities.iter().enumerate() {
+        s.import_typed(
+            &format!("1,https://hoster.example/q{i},0,{q},spa"),
+            Kind::Movie,
+            T0 + i as i64,
+        )
+        .unwrap();
+    }
+    // an older film still goes first, whatever its quality
+    s.import_typed(
+        "2,https://hoster.example/old,0,SD,spa",
+        Kind::Movie,
+        T0 + 20,
+    )
+    .unwrap();
+    let catalog = dir.path().join("catalog.db");
+    catalog_db(
+        &catalog,
+        &[(1, "2001-01-01", "Drama"), (2, "1990-01-01", "Drama")],
+        &[],
+    );
+    s.import_catalog_meta(&catalog, T0).unwrap();
+
+    let mut order = Vec::new();
+    for i in 0..10 {
+        let (w, _) = worker(&s, &format!("w{i}"));
+        let c = s.claim(&w, T0 + 30 + i).unwrap().unwrap();
+        let j = s.job(&c.assignment.job_id).unwrap();
+        order.push(format!("{}:{}", j.tmdb_id.unwrap(), j.quality.unwrap()));
+    }
+    assert_eq!(
+        order,
+        [
+            "2:SD",
+            "1:1080p (R)",
+            "1:8K HDR10",
+            "1:DV HDR10",
+            "1:4K HDR10+",
+            "1:4K HDR10",
+            "1:4K",
+            "1:HD",
+            "1:SD",
+            "1:weird",
+        ]
+    );
+}
+
+#[test]
 fn higher_priority_beats_the_turn_and_the_mix_can_be_turned_off() {
     use reborn_coordinator::media::Kind;
     let s = Store::open_in_memory(settings()).unwrap();
