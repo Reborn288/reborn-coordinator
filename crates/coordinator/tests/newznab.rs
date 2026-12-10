@@ -288,3 +288,66 @@ async fn public_catalog_lists() {
     );
     assert_eq!(v["items"].as_array().unwrap().len(), 0);
 }
+
+/// Walking the whole catalog page by page (as mirrors do) returns every
+/// published NZB once, newest first, with its metadata; also with a title.
+#[test]
+fn public_search_pages_cover_the_catalog_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let nzb_dir = dir.path().join("nzb");
+    let st = store::Store::open(&dir.path().join("c.db"), store::QueueSettings::default()).unwrap();
+    let mut ids = vec![];
+    for i in 0..7 {
+        ids.push(publish(
+            &st,
+            &nzb_dir,
+            &format!("p{i}"),
+            series(137, 1, i + 1, "1080p"),
+            1_000 + i * 10,
+            true,
+        ));
+    }
+    st.tmdb_save(
+        Wanted::Title {
+            kind: Kind::Series,
+            id: 137,
+        },
+        Fetched::Title(TitleInfo {
+            title: "W.I.T.C.H.".into(),
+            year: Some(2004),
+            overview: None,
+            poster_path: None,
+            runtime_mins: None,
+            release_date: Some("2004-12-18".into()),
+        }),
+        10,
+    )
+    .unwrap();
+    let newest_first: Vec<String> = ids.iter().rev().cloned().collect();
+    for title in [None, Some("w.i.t.c".to_string())] {
+        let mut seen = vec![];
+        for offset in (0..9).step_by(3) {
+            let (items, total) = st
+                .public_search(
+                    &store::PublicQuery {
+                        kind: None,
+                        tmdb_id: None,
+                        season: None,
+                        episode: None,
+                        title: title.clone(),
+                        limit: 3,
+                        offset,
+                    },
+                    2_000,
+                )
+                .unwrap();
+            assert_eq!(total, 7);
+            for it in items {
+                assert_eq!(it.title.as_deref(), Some("W.I.T.C.H."));
+                assert_eq!(it.episode, Some(it.published_at / 10 - 99));
+                seen.push(it.nzb_id);
+            }
+        }
+        assert_eq!(seen, newest_first, "title filter: {title:?}");
+    }
+}

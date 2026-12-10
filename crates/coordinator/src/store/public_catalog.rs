@@ -220,34 +220,56 @@ impl Store {
         } else {
             "n.state IN ('complete','verified')"
         };
-        let from = format!(
+        let filter = filters.join(" AND ");
+        // Title metadata is only needed to pick the page when a title is
+        // searched (each join matches at most one row: counts never change).
+        let title_joins = if filter.contains("m.title") {
+            "LEFT JOIN tmdb_meta m ON m.kind = c.kind AND m.tmdb_id = c.tmdb_id AND m.status = 'ok'
+             LEFT JOIN content_meta cm ON cm.kind = c.kind AND cm.tmdb_id = c.tmdb_id"
+        } else {
+            ""
+        };
+        let matching = format!(
             "FROM catalog_files c
+             JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
+             {title_joins}
+             WHERE {filter}"
+        );
+        let total: i64 = c.query_row(
+            &format!("SELECT COUNT(DISTINCT c.nzb_id) {matching}"),
+            rusqlite::params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?;
+        // The page is picked from NZB ids and dates alone, and only those NZBs
+        // are then joined with their metadata: sorting the whole catalog with
+        // every column (media JSON included) took about a minute per deep page
+        // in production and held the store for all of it.
+        let mut page = args.clone();
+        page.push(Value::Integer(q.limit.clamp(0, 1000)));
+        page.push(Value::Integer(q.offset.max(0)));
+        page.extend(args.iter().cloned());
+        let mut st = c.prepare(&format!(
+            "WITH pg AS (
+                SELECT c.nzb_id, MAX(c.published_at) AS published_at {matching}
+                GROUP BY c.nzb_id
+                ORDER BY published_at DESC, c.nzb_id
+                LIMIT ? OFFSET ?
+             )
+             SELECT c.nzb_id, c.kind, c.tmdb_id, c.season, c.episode, c.quality, c.audio,
+                    SUM(c.size), MAX(c.published_at), COALESCE(m.title, cm.title),
+                    COALESCE(m.year, CAST(substr(cm.release_date, 1, 4) AS INTEGER)), e.name,
+                    MAX(c.media_info_json), MAX(c.original_name),
+                    CASE WHEN m.title IS NOT NULL THEN 'tmdb' WHEN cm.title IS NOT NULL THEN 'catalog' END
+             FROM pg
+             JOIN catalog_files c ON c.nzb_id = pg.nzb_id
              JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
              LEFT JOIN tmdb_meta m ON m.kind = c.kind AND m.tmdb_id = c.tmdb_id AND m.status = 'ok'
              LEFT JOIN content_meta cm ON cm.kind = c.kind AND cm.tmdb_id = c.tmdb_id
              LEFT JOIN tmdb_episode e ON c.kind = 'series' AND e.tmdb_id = c.tmdb_id
                   AND e.season = c.season AND e.episode = c.episode AND e.status = 'ok'
-             WHERE {}",
-            filters.join(" AND ")
-        );
-        let total: i64 = c.query_row(
-            &format!("SELECT COUNT(DISTINCT c.nzb_id) {from}"),
-            rusqlite::params_from_iter(args.iter()),
-            |r| r.get(0),
-        )?;
-        let mut page = args.clone();
-        page.push(Value::Integer(q.limit.clamp(0, 1000)));
-        page.push(Value::Integer(q.offset.max(0)));
-        let mut st = c.prepare(&format!(
-            "SELECT c.nzb_id, c.kind, c.tmdb_id, c.season, c.episode, c.quality, c.audio,
-                    SUM(c.size), MAX(c.published_at), COALESCE(m.title, cm.title),
-                    COALESCE(m.year, CAST(substr(cm.release_date, 1, 4) AS INTEGER)), e.name,
-                    MAX(c.media_info_json), MAX(c.original_name),
-                    CASE WHEN m.title IS NOT NULL THEN 'tmdb' WHEN cm.title IS NOT NULL THEN 'catalog' END
-             {from}
+             WHERE {filter}
              GROUP BY c.nzb_id
-             ORDER BY MAX(c.published_at) DESC, c.nzb_id
-             LIMIT ? OFFSET ?"
+             ORDER BY MAX(pg.published_at) DESC, c.nzb_id"
         ))?;
         let items = st
             .query_map(rusqlite::params_from_iter(page.iter()), |r| {
