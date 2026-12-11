@@ -685,6 +685,114 @@ ALTER TABLE jobs ADD COLUMN quality_rank INTEGER GENERATED ALWAYS AS (CASE
 DROP INDEX jobs_dispatch;
 CREATE INDEX jobs_dispatch ON jobs(state, kind, priority DESC, dispatch_date, season, episode, quality_rank, created_at);
 "#,
+    // `REPEATED` stored in `jobs.repeated` for the jobs waiting in the queue
+    // (pending and retrying), so the first claim pass ("new content first")
+    // walks only new jobs instead of every repeated one before them (176k
+    // repeated series made each claim scan for ~0.5 s with the single DB
+    // connection held). Triggers refresh the waiting jobs of a content key
+    // whenever the catalog or another job of that key changes; the claim still
+    // checks `REPEATED` itself, so the flag only narrows the scan. The
+    // expression below must stay equal to `REPEATED` (a test checks it).
+    r#"
+ALTER TABLE jobs ADD COLUMN repeated INTEGER NOT NULL DEFAULT 0;
+UPDATE jobs SET repeated = 1 WHERE state IN ('pending','retrying') AND (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)));
+CREATE INDEX jobs_dispatch_new ON jobs(state, kind, repeated, priority DESC, dispatch_date, season, episode, quality_rank, created_at);
+CREATE TRIGGER jobs_repeated_insert AFTER INSERT ON jobs
+WHEN NEW.kind IS NOT NULL AND NEW.tmdb_id IS NOT NULL
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND season IS NEW.season AND episode IS NEW.episode
+       AND state IN ('pending','retrying');
+END;
+CREATE TRIGGER jobs_repeated_self AFTER UPDATE OF state, kind, tmdb_id, season, episode ON jobs
+WHEN NEW.state IN ('pending','retrying')
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE id = NEW.id;
+END;
+CREATE TRIGGER jobs_repeated_siblings AFTER UPDATE OF state, kind, tmdb_id, season, episode ON jobs
+WHEN (OLD.state IN ('assigned','running','completed','reused')) IS NOT (NEW.state IN ('assigned','running','completed','reused'))
+  OR OLD.kind IS NOT NEW.kind OR OLD.tmdb_id IS NOT NEW.tmdb_id
+  OR OLD.season IS NOT NEW.season OR OLD.episode IS NOT NEW.episode
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = OLD.kind AND tmdb_id = OLD.tmdb_id AND season IS OLD.season AND episode IS OLD.episode
+       AND state IN ('pending','retrying');
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND season IS NEW.season AND episode IS NEW.episode
+       AND state IN ('pending','retrying');
+END;
+CREATE TRIGGER jobs_repeated_delete AFTER DELETE ON jobs
+WHEN OLD.state IN ('assigned','running','completed','reused')
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = OLD.kind AND tmdb_id = OLD.tmdb_id AND season IS OLD.season AND episode IS OLD.episode
+       AND state IN ('pending','retrying');
+END;
+CREATE TRIGGER catalog_repeated_insert AFTER INSERT ON catalog_files
+WHEN NEW.kind IS NOT NULL AND NEW.tmdb_id IS NOT NULL
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND season IS NEW.season AND episode IS NEW.episode
+       AND state IN ('pending','retrying');
+END;
+CREATE TRIGGER catalog_repeated_delete AFTER DELETE ON catalog_files
+WHEN OLD.kind IS NOT NULL AND OLD.tmdb_id IS NOT NULL
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = OLD.kind AND tmdb_id = OLD.tmdb_id AND season IS OLD.season AND episode IS OLD.episode
+       AND state IN ('pending','retrying');
+END;
+CREATE TRIGGER catalog_repeated_update AFTER UPDATE OF job_id, kind, tmdb_id, season, episode ON catalog_files
+BEGIN
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = OLD.kind AND tmdb_id = OLD.tmdb_id AND season IS OLD.season AND episode IS OLD.episode
+       AND state IN ('pending','retrying');
+    UPDATE jobs SET repeated = (jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))
+     WHERE kind = NEW.kind AND tmdb_id = NEW.tmdb_id AND season IS NEW.season AND episode IS NEW.episode
+       AND state IN ('pending','retrying');
+END;
+"#,
 ];
 
 mod catalog_titles;
@@ -2527,7 +2635,9 @@ impl Store {
         };
         for only_new in [true, false] {
             let new_filter = if only_new {
-                format!("AND NOT {REPEATED}")
+                // `repeated = 0` lets the walk use `jobs_dispatch_new` and
+                // skip the repeated jobs; `REPEATED` stays the real check.
+                format!("AND repeated = 0 AND NOT {REPEATED}")
             } else {
                 String::new()
             };
@@ -4789,5 +4899,166 @@ mod par2_match_tests {
             &equal_count_par2_only,
             &completed(&["abc.mkv"])
         ));
+    }
+}
+
+#[cfg(test)]
+mod repeated_flag_tests {
+    use super::*;
+    use crate::media::Kind;
+
+    fn squash(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The stored flag is only a shortcut for `REPEATED`: the migration and
+    /// its triggers must use the very same expression.
+    #[test]
+    fn migration_uses_the_repeated_expression() {
+        let migration = squash(MIGRATIONS.last().unwrap());
+        let inner = squash(REPEATED);
+        assert!(migration.contains(&inner));
+        // backfill + 2 per two-key trigger + 1 per one-key trigger
+        assert_eq!(migration.matches(&inner).count(), 10);
+    }
+
+    fn mismatches(store: &Store) -> i64 {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')
+                      AND repeated IS NOT {REPEATED}"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn sql(store: &Store, q: &str) {
+        store.conn.lock().unwrap().execute_batch(q).unwrap();
+    }
+
+    fn flag(store: &Store, link: &str) -> bool {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT repeated FROM jobs WHERE link LIKE '%' || ?1",
+                [link],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn flag_follows_the_catalog_and_the_other_jobs() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        sql(&store, "PRAGMA foreign_keys = OFF");
+        store
+            .import_typed(
+                "78,https://hoster.example/br-1080,0,1080p,spa\n78,https://hoster.example/br-2160,5,2160p,spa",
+                Kind::Movie,
+                100,
+            )
+            .unwrap();
+        store
+            .import_typed(
+                "1399,1,3,https://hoster.example/got-a,0,720p,spa\n1399,1,3,https://hoster.example/got-b,0,1080p,spa",
+                Kind::Series,
+                100,
+            )
+            .unwrap();
+        assert_eq!(mismatches(&store), 0);
+        assert!(!flag(&store, "br-1080"));
+
+        // a claimed sibling makes the other link repeated
+        let token = store.create_enrollment_token("t", 3600, 100).unwrap();
+        let (w, _) = store
+            .register_worker(&token, "w", "test", "0.1", 100)
+            .unwrap();
+        let a = store.claim(&w, 101).unwrap().unwrap().assignment;
+        assert_eq!(a.link, "https://hoster.example/br-2160");
+        assert!(flag(&store, "br-1080"));
+        assert_eq!(mismatches(&store), 0);
+
+        // back to the queue: nothing else holds the film
+        sql(
+            &store,
+            "UPDATE jobs SET state = 'retrying' WHERE link LIKE '%br-2160'",
+        );
+        assert!(!flag(&store, "br-1080"));
+        assert!(!flag(&store, "br-2160"));
+        assert_eq!(mismatches(&store), 0);
+
+        // the episode enters the catalog from an import (no job)
+        sql(
+            &store,
+            "INSERT INTO catalog_files (nzb_id, original_name, publish_name, size, provenance,
+                 confidence, published_at, kind, tmdb_id, season, episode)
+             VALUES ('n1', 'got.mkv', 'got.mkv', 1, 'import', 'confirmed', 1, 'series', 1399, 1, 3)",
+        );
+        assert!(flag(&store, "got-a") && flag(&store, "got-b"));
+        assert_eq!(mismatches(&store), 0);
+        // it is re-identified as another episode, then removed
+        sql(&store, "UPDATE catalog_files SET episode = 4");
+        assert!(!flag(&store, "got-a"));
+        sql(&store, "UPDATE catalog_files SET episode = 3");
+        assert!(flag(&store, "got-a"));
+        sql(&store, "DELETE FROM catalog_files");
+        assert!(!flag(&store, "got-a"));
+        assert_eq!(mismatches(&store), 0);
+
+        // a completed job of the film, then deleted
+        sql(
+            &store,
+            "UPDATE jobs SET state = 'completed' WHERE link LIKE '%br-2160'",
+        );
+        assert!(flag(&store, "br-1080"));
+        sql(&store, "DELETE FROM jobs WHERE link LIKE '%br-2160'");
+        assert!(!flag(&store, "br-1080"));
+        // a job moved onto a held content key, and back
+        sql(
+            &store,
+            "UPDATE jobs SET state = 'running' WHERE link LIKE '%got-b'",
+        );
+        sql(
+            &store,
+            "UPDATE jobs SET kind = 'series', tmdb_id = 1399, season = 1, episode = 3 WHERE link LIKE '%br-1080'",
+        );
+        assert!(flag(&store, "br-1080") && flag(&store, "got-a"));
+        sql(
+            &store,
+            "UPDATE jobs SET kind = 'movie', tmdb_id = 78, season = NULL, episode = NULL WHERE link LIKE '%br-1080'",
+        );
+        assert!(!flag(&store, "br-1080"));
+        assert_eq!(mismatches(&store), 0);
+    }
+
+    /// The first claim pass must walk the index that skips repeated jobs.
+    #[test]
+    fn new_content_pass_uses_the_repeated_index() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let c = store.conn.lock().unwrap();
+        let plan: Vec<String> = c
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM jobs
+                  WHERE state = 'pending' AND kind = 'series' AND repeated = 0 AND NOT {REPEATED}
+                  ORDER BY priority DESC, dispatch_date, season, episode, quality_rank, created_at LIMIT 1"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("jobs_dispatch_new")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
     }
 }
