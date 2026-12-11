@@ -845,18 +845,25 @@ const MAX_TITLE_CHARS: usize = 200;
 /// a longer requested delay is clamped to one week.
 pub const MAX_RETRY_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
 /// A link reported down (e.g. AllDebrid `LINK_DOWN`) by this many different
-/// hoster accounts is given up as unavailable.
-pub const UNAVAILABLE_CONFIRMATIONS: i64 = 3;
-/// After the second account confirms a link down, the last check waits at
-/// least this long.
-pub const UNAVAILABLE_LAST_CHECK_SECS: u64 = 24 * 60 * 60;
+/// hoster accounts is given up as unavailable. The first report of each new
+/// account (from a new worker) does not spend one of the job's attempts, so
+/// the attempt budget does not end the link before they all checked it.
+pub const UNAVAILABLE_CONFIRMATIONS: i64 = 10;
+/// How long a link reported down waits before another account re-checks it:
+/// none (the worker asks for hours; missing content should not wait while
+/// other qualities of uploaded content are handed out). The reporting
+/// account itself still skips it for [`UNAVAILABLE_SAME_ACCOUNT_SECS`].
+pub const UNAVAILABLE_RECHECK_SECS: u64 = 0;
 /// An account that reported a link down is not handed that link again for
 /// this long (other accounts check it first). Past it the same account may
 /// re-check, so a network with a single account never gets stuck; the
 /// job's normal attempt budget still ends it.
 pub const UNAVAILABLE_SAME_ACCOUNT_SECS: i64 = 48 * 60 * 60;
 /// Error recorded on a link given up as unavailable.
-pub const LINK_UNAVAILABLE_ERROR: &str = "link unavailable: reported down by 3 different accounts";
+pub const LINK_UNAVAILABLE_ERROR: &str = "link unavailable: reported down by 10 different accounts";
+/// Start shared by [`LINK_UNAVAILABLE_ERROR`] and the errors stored when the
+/// threshold was lower ("… by 3 different accounts").
+pub const LINK_UNAVAILABLE_PREFIX: &str = "link unavailable: reported down by ";
 
 /// The account a worker checks hoster links with: its anonymous fingerprint
 /// when it sent a well-formed one, else one pseudo-account per worker.
@@ -3896,9 +3903,7 @@ impl Store {
         // `UNAVAILABLE_CONFIRMATIONS` different accounts agree.
         let mut delay = req.retry_after_secs.map(|s| s.min(MAX_RETRY_AFTER_SECS));
         let mut confirmed_down = false;
-        if let Some(base) = delay
-            && req.retryable
-        {
+        if delay.is_some() && req.retryable {
             let stored: Option<String> = tx
                 .query_row(
                     "SELECT source_account FROM workers WHERE id = ?1",
@@ -3911,6 +3916,20 @@ impl Store {
                 req.source_account.as_deref().or(stored.as_deref()),
                 worker_id,
             );
+            // A new account on a new worker checks for free: only re-checks
+            // (or one worker rotating fingerprints) spend attempts.
+            let fresh: bool = tx.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM job_unavailable_reports
+                    WHERE job_id = ?1 AND (account = ?2 OR worker_id = ?3))",
+                params![job, account, worker_id],
+                |r| r.get(0),
+            )?;
+            if fresh {
+                tx.execute(
+                    "UPDATE jobs SET attempts = MAX(attempts - 1, 0) WHERE id = ?1",
+                    [&job],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO job_unavailable_reports (job_id, account, worker_id, reported_at)
                  VALUES (?1, ?2, ?3, ?4)
@@ -3927,11 +3946,7 @@ impl Store {
             // The fingerprint is the worker's word: a single enrolled worker
             // (e.g. after rotating its key) never gives a link up alone.
             confirmed_down = accounts >= UNAVAILABLE_CONFIRMATIONS && workers >= 2;
-            if accounts >= 2 {
-                // `base` is already clamped to MAX_RETRY_AFTER_SECS, which
-                // exceeds the last-check delay.
-                delay = Some(base.max(UNAVAILABLE_LAST_CHECK_SECS));
-            }
+            delay = Some(UNAVAILABLE_RECHECK_SECS);
         }
         let err = if confirmed_down {
             format!("{LINK_UNAVAILABLE_ERROR} (last: {err})")
