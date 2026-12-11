@@ -793,6 +793,15 @@ BEGIN
        AND state IN ('pending','retrying');
 END;
 "#,
+    // A worker whose hoster account says every link is down (an exhausted
+    // or blocked account; AllDebrid answers LINK_DOWN) must not keep marking
+    // the whole queue as unavailable: count its consecutive "down" reports.
+    r#"
+ALTER TABLE workers ADD COLUMN down_streak INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN down_streak_since INTEGER;
+ALTER TABLE workers ADD COLUMN down_streak_at INTEGER;
+CREATE INDEX job_unavailable_reports_worker ON job_unavailable_reports(worker_id, reported_at);
+"#,
 ];
 
 mod catalog_titles;
@@ -855,6 +864,17 @@ pub const UNAVAILABLE_LAST_CHECK_SECS: u64 = 24 * 60 * 60;
 /// re-check, so a network with a single account never gets stuck; the
 /// job's normal attempt budget still ends it.
 pub const UNAVAILABLE_SAME_ACCOUNT_SECS: i64 = 48 * 60 * 60;
+/// Links reported down in a row, with no completed job in between, after
+/// which a worker's hoster account is suspect: a healthy account also gets
+/// dead links, but never this many in a row (the usual rate is under half).
+pub const DOWN_STREAK_LIMIT: i64 = 25;
+/// A suspect worker gets no new job until this long after its last "down"
+/// report; then it may try one, which either breaks the streak (a completed
+/// job) or restarts the wait.
+pub const DOWN_STREAK_COOLDOWN_SECS: i64 = 30 * 60;
+/// Status detail shown for a worker held back by [`DOWN_STREAK_LIMIT`].
+pub const DOWN_STREAK_DETAIL: &str =
+    "hoster account reports every link down (exhausted or blocked?): paused for 30 min";
 /// Error recorded on a link given up as unavailable.
 pub const LINK_UNAVAILABLE_ERROR: &str = "link unavailable: reported down by 3 different accounts";
 
@@ -2925,6 +2945,26 @@ impl Store {
                 }));
             }
         }
+        // A worker on a long LINK_DOWN streak gets no new job for a while:
+        // its account, not the queue, is the problem.
+        let (streak, streak_at): (i64, Option<i64>) = tx.query_row(
+            "SELECT down_streak, down_streak_at FROM workers WHERE id = ?1",
+            [worker_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if streak >= DOWN_STREAK_LIMIT
+            && streak_at.is_some_and(|at| at > now - DOWN_STREAK_COOLDOWN_SECS)
+        {
+            tx.execute(
+                "UPDATE workers SET status = 'provider_restricted', status_detail = ?2
+                 WHERE id = ?1 AND NOT EXISTS (
+                   SELECT 1 FROM assignments
+                   WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?3)",
+                params![worker_id, DOWN_STREAK_DETAIL, now],
+            )?;
+            tx.commit()?;
+            return Ok(ClaimOutcome::Empty);
+        }
         let job = Self::next_job(
             &tx,
             worker_id,
@@ -3826,6 +3866,7 @@ impl Store {
             tx.execute(
             "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_downloaded = bytes_downloaded + ?2,
                 bytes_uploaded = bytes_uploaded + ?3, status = 'available',
+                down_streak = 0, down_streak_since = NULL, down_streak_at = NULL,
                 last_upload_bps = CASE WHEN ?4 > 0 THEN ?4 ELSE last_upload_bps END,
                 last_upload_bps_at = CASE WHEN ?4 > 0 THEN ?5 ELSE last_upload_bps_at END
              WHERE id = ?1",
@@ -3852,6 +3893,55 @@ impl Store {
             let _ = std::fs::remove_file(path);
         }
         result
+    }
+
+    /// Counts one more "link down" report in the worker's streak. Returns
+    /// `true` when the worker was already suspect, so the report must be
+    /// ignored. When the streak reaches [`DOWN_STREAK_LIMIT`], the reports
+    /// it made during it are withdrawn and their jobs get their attempt
+    /// back: they were the account's fault, not the links'.
+    fn count_down_report(tx: &Connection, worker_id: &str, now: i64) -> Result<bool, StoreError> {
+        let (streak, since): (i64, Option<i64>) = tx.query_row(
+            "SELECT down_streak, down_streak_since FROM workers WHERE id = ?1",
+            [worker_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let since = since.filter(|_| streak > 0).unwrap_or(now);
+        tx.execute(
+            "UPDATE workers SET down_streak = down_streak + 1, down_streak_since = ?2,
+                down_streak_at = ?3 WHERE id = ?1",
+            params![worker_id, since, now],
+        )?;
+        if streak >= DOWN_STREAK_LIMIT {
+            return Ok(true);
+        }
+        if streak + 1 == DOWN_STREAK_LIMIT {
+            let refunded = tx.execute(
+                "UPDATE jobs SET attempts = MAX(attempts - 1, 0), not_before = 0,
+                    state = CASE WHEN attempts - 1 <= 0 THEN 'pending' ELSE 'retrying' END
+                 WHERE state = 'retrying' AND id IN (
+                   SELECT job_id FROM job_unavailable_reports
+                   WHERE worker_id = ?1 AND reported_at >= ?2)",
+                params![worker_id, since],
+            )?;
+            tx.execute(
+                "DELETE FROM job_unavailable_reports WHERE worker_id = ?1 AND reported_at >= ?2",
+                params![worker_id, since],
+            )?;
+            Self::event(
+                tx,
+                now,
+                None,
+                Some(worker_id),
+                "down_streak",
+                Some(&format!(
+                    "{DOWN_STREAK_LIMIT} links down in a row: reports withdrawn, {refunded} jobs requeued"
+                )),
+            );
+            // The current report is part of the streak: drop it too.
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn fail(
@@ -3895,6 +3985,27 @@ impl Store {
         // re-checked later by a different account, and given up once
         // `UNAVAILABLE_CONFIRMATIONS` different accounts agree.
         let mut delay = req.retry_after_secs.map(|s| s.min(MAX_RETRY_AFTER_SECS));
+        if delay.is_some() && req.retryable && Self::count_down_report(&tx, worker_id, now)? {
+            // The account is suspect: this report says nothing about the
+            // link. Requeue the job and give back the attempt, as a release.
+            tx.execute(
+                "UPDATE jobs SET attempts = MAX(attempts - 1, 0),
+                    state = CASE WHEN attempts - 1 <= 0 THEN 'pending' ELSE 'retrying' END,
+                    worker_id = NULL, not_before = 0, updated_at = ?2
+                 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![job, now],
+            )?;
+            Self::event(
+                &tx,
+                now,
+                Some(&job),
+                Some(worker_id),
+                "released",
+                Some(&format!("ignored (account on a LINK_DOWN streak): {err}")),
+            );
+            tx.commit()?;
+            return Ok(());
+        }
         let mut confirmed_down = false;
         if let Some(base) = delay
             && req.retryable
@@ -4915,7 +5026,12 @@ mod repeated_flag_tests {
     /// its triggers must use the very same expression.
     #[test]
     fn migration_uses_the_repeated_expression() {
-        let migration = squash(MIGRATIONS.last().unwrap());
+        let migration = squash(
+            MIGRATIONS
+                .iter()
+                .find(|m| m.contains("ADD COLUMN repeated"))
+                .unwrap(),
+        );
         let inner = squash(REPEATED);
         assert!(migration.contains(&inner));
         // backfill + 2 per two-key trigger + 1 per one-key trigger
