@@ -1147,9 +1147,13 @@ fn fail_down(s: &Store, w: &str, a: reborn_protocol::Assignment, account: Option
 }
 
 const ACC1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const ACC2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const ACC3: &str = "cccccccccccccccccccccccccccccccc";
+
+/// The `n`-th test account fingerprint (32 hex digits).
+fn acc(n: i64) -> String {
+    format!("{n:032x}")
+}
 const H: i64 = 60 * 60;
+const RECHECK: i64 = UNAVAILABLE_RECHECK_SECS as i64;
 
 #[test]
 fn unavailable_link_retry_is_delayed_and_bounded() {
@@ -1160,28 +1164,35 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
         T0,
     )
     .unwrap();
-    let (w1, _) = worker(&s, "w1");
+    // one worker per account; `w1b` shares the first account
+    let accounts: Vec<String> = (1..=UNAVAILABLE_CONFIRMATIONS).map(acc).collect();
+    let workers: Vec<String> = accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (w, _) = worker(&s, &format!("w{i}"));
+            s.set_worker_source_account(&w, Some(a)).unwrap();
+            w
+        })
+        .collect();
     let (w1b, _) = worker(&s, "w1b");
-    let (w2, _) = worker(&s, "w2");
-    let (w3, _) = worker(&s, "w3");
-    s.set_worker_source_account(&w1, Some(ACC1)).unwrap();
-    s.set_worker_source_account(&w1b, Some(ACC1)).unwrap();
-    s.set_worker_source_account(&w2, Some(ACC2)).unwrap();
-    s.set_worker_source_account(&w3, Some(ACC3)).unwrap();
+    s.set_worker_source_account(&w1b, Some(&accounts[0]))
+        .unwrap();
+    let (w1, w2) = (&workers[0], &workers[1]);
 
-    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    let a = s.claim(w1, T0).unwrap().unwrap().assignment;
     assert!(a.link.ends_with("/dead"), "pending jobs go first");
     let dead = a.job_id.clone();
-    fail_down(&s, &w1, a, Some(ACC1), T0 + 1);
+    fail_down(&s, w1, a, Some(&accounts[0]), T0 + 1);
     let j = s.job(&dead).unwrap();
     assert_eq!(j.state, "retrying");
-    assert_eq!(j.not_before, T0 + 1 + 6 * H);
+    assert_eq!(j.not_before, T0 + 1 + RECHECK);
 
     // the live job is served while the dead one waits
-    let b = s.claim(&w2, T0 + 2).unwrap().unwrap().assignment;
+    let b = s.claim(w2, T0 + 2).unwrap().unwrap().assignment;
     assert!(b.link.ends_with("/live"));
     s.fail(
-        &w2,
+        w2,
         &FailRequest {
             assignment_id: b.assignment_id,
             lease_token: b.lease_token,
@@ -1194,29 +1205,31 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
         T0 + 3,
     )
     .unwrap();
-    assert!(
-        s.claim(&w3, T0 + 4).unwrap().is_none(),
-        "not before not_before"
-    );
 
     // after the delay, the same account (another worker) does not get it…
-    let t = T0 + 1 + 6 * H + 1;
+    let mut t = T0 + 1 + RECHECK + 1;
     assert!(s.claim(&w1b, t).unwrap().is_none(), "same account waits");
-    // …a different account re-checks it, and confirms it down
-    let c = s.claim(&w2, t).unwrap().unwrap().assignment;
-    assert_eq!(c.job_id, dead);
-    fail_down(&s, &w2, c, Some(ACC2), t + 1);
-    let j = s.job(&dead).unwrap();
-    assert_eq!(j.state, "retrying", "two accounts are not enough");
-    assert_eq!(j.not_before, t + 1 + UNAVAILABLE_LAST_CHECK_SECS as i64);
+    // …the other accounts re-check it one after another, without spending
+    // the job's attempts (5)
+    let last = workers.len() - 1;
+    for (i, w) in workers.iter().enumerate().take(last).skip(1) {
+        let c = s.claim(w, t).unwrap().unwrap().assignment;
+        assert_eq!(c.job_id, dead);
+        fail_down(&s, w, c, Some(&accounts[i]), t + 1);
+        let j = s.job(&dead).unwrap();
+        assert_eq!(j.state, "retrying", "{} accounts are not enough", i + 1);
+        assert_eq!(j.attempts, 0);
+        let wait = RECHECK;
+        assert_eq!(j.not_before, t + 1 + wait);
+        t += 1 + wait + 1;
+    }
 
-    // a third account takes the last check, much later
-    let t = t + 1 + UNAVAILABLE_LAST_CHECK_SECS as i64 + 1;
-    let d = s.claim(&w3, t).unwrap().unwrap().assignment;
+    // the last account takes the last check
+    let d = s.claim(&workers[last], t).unwrap().unwrap().assignment;
     assert_eq!(d.job_id, dead);
-    fail_down(&s, &w3, d, Some(ACC3), t + 1);
+    fail_down(&s, &workers[last], d, Some(&accounts[last]), t + 1);
     let j = s.job(&dead).unwrap();
-    assert_eq!(j.state, "failed", "three accounts agree: unavailable");
+    assert_eq!(j.state, "failed", "every account agrees: unavailable");
     assert!(
         j.last_error
             .as_deref()
@@ -1230,7 +1243,7 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
     let j = s.job(&dead).unwrap();
     assert_eq!(j.state, "pending");
     assert_eq!(j.not_before, 0);
-    assert!(s.claim(&w1, t + 3).unwrap().is_some(), "reports cleared");
+    assert!(s.claim(w1, t + 3).unwrap().is_some(), "reports cleared");
 }
 
 #[test]
@@ -1264,7 +1277,7 @@ fn single_account_rechecks_after_the_exclusion_window() {
     );
     let j = s.job(&a_job(&s)).unwrap();
     assert_eq!(j.state, "retrying", "one account counts once");
-    assert_eq!(j.attempts, 2);
+    assert_eq!(j.attempts, 1, "only the re-check spends an attempt");
 }
 
 #[test]
@@ -1282,14 +1295,12 @@ fn workers_without_fingerprint_count_as_their_own_account() {
     fail_down(&s, &old2, b, None, t);
     let j = s.job(&a_job(&s)).unwrap();
     assert_eq!(j.state, "retrying");
-    assert_eq!(j.not_before, t + UNAVAILABLE_LAST_CHECK_SECS as i64);
+    assert_eq!(j.not_before, t + RECHECK);
     // a malformed fingerprint is not trusted as an account either
     s.set_worker_source_account(&old1, Some("not-hex!"))
         .unwrap();
     assert!(
-        s.claim(&old1, t + UNAVAILABLE_LAST_CHECK_SECS as i64 + 1)
-            .unwrap()
-            .is_none(),
+        s.claim(&old1, t + RECHECK + 1).unwrap().is_none(),
         "falls back to the per-worker account, which already reported"
     );
 }
@@ -1303,7 +1314,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
     let s = Store::open_in_memory(settings()).unwrap();
     s.import_links("https://hoster.example/a", 0, T0).unwrap();
     let (w, _) = worker(&s, "w");
-    // untrusted value: clamped to MAX_RETRY_AFTER_SECS
+    // untrusted value: clamped, and a link reported down is re-checked soon
     let a = s.claim(&w, T0).unwrap().unwrap().assignment;
     s.fail(
         &w,
@@ -1323,11 +1334,11 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
     assert_eq!(j.state, "retrying");
     assert_eq!(
         j.not_before,
-        T0 + 1 + MAX_RETRY_AFTER_SECS as i64,
-        "delay clamped to one week"
+        T0 + 1 + RECHECK,
+        "delay capped to the re-check"
     );
-    // clamped delay respected: not claimable, but the state still shows
-    assert!(s.claim(&w, T0 + 2).unwrap().is_none(), "week-long delay");
+    // delay respected: not claimable, but the state still shows
+    assert!(s.claim(&w, T0 + 2).unwrap().is_none(), "capped delay");
     // no field at all: exactly the old behaviour (retrying, claimable at once)
     let b = s
         .claim(&w, T0 + 1 + MAX_RETRY_AFTER_SECS as i64 + 1)
@@ -1437,8 +1448,9 @@ fn migration_adds_not_before_to_an_existing_database() {
         5,
     )
     .unwrap();
-    assert_eq!(s.job("j1").unwrap().not_before, 65);
-    assert!(s.claim(&w, 6).unwrap().is_none(), "delay applies");
+    // no wait for other accounts (`UNAVAILABLE_RECHECK_SECS`)
+    assert_eq!(s.job("j1").unwrap().not_before, 5);
+    assert!(s.claim(&w, 6).unwrap().is_none(), "same account skips it");
     // another account re-checks it after the delay
     let (w2, _) = worker(&s, "w2");
     assert!(
@@ -1669,14 +1681,28 @@ fn one_worker_rotating_fingerprints_never_gives_a_link_up() {
         .unwrap();
     let (w, _) = worker(&s, "w");
     let mut t = T0;
-    for acc in [ACC1, ACC2, ACC3] {
-        s.set_worker_source_account(&w, Some(acc)).unwrap();
+    for n in 1..UNAVAILABLE_CONFIRMATIONS {
+        let acc = acc(n);
+        s.set_worker_source_account(&w, Some(&acc)).unwrap();
         let a = s.claim(&w, t).unwrap().unwrap().assignment;
-        fail_down(&s, &w, a, Some(acc), t);
+        fail_down(&s, &w, a, Some(&acc), t);
         t += MAX_RETRY_AFTER_SECS as i64 + 1;
     }
     let j = s.job(&a_job(&s)).unwrap();
-    assert_eq!(j.state, "retrying", "three accounts but one worker: {j:?}");
+    assert_eq!(j.state, "retrying", "many accounts but one worker: {j:?}");
+    // only its first report was free: the attempt budget still ends it
+    assert_eq!(j.attempts, UNAVAILABLE_CONFIRMATIONS - 2);
+    for n in UNAVAILABLE_CONFIRMATIONS..=UNAVAILABLE_CONFIRMATIONS + 1 {
+        let a = s.claim(&w, t).unwrap().unwrap().assignment;
+        fail_down(&s, &w, a, Some(&acc(n)), t);
+        t += MAX_RETRY_AFTER_SECS as i64 + 1;
+    }
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(
+        j.state, "failed",
+        "out of attempts, not confirmed down: {j:?}"
+    );
+    assert!(!j.last_error.unwrap().starts_with(LINK_UNAVAILABLE_PREFIX));
 }
 
 #[test]
@@ -1689,11 +1715,12 @@ fn retry_rounds_skip_links_confirmed_unavailable() {
     s.import_links("https://hoster.example/dead", 0, T0)
         .unwrap();
     let mut t = T0;
-    for (name, acc) in [("w1", ACC1), ("w2", ACC2), ("w3", ACC3)] {
-        let (w, _) = worker(&s, name);
-        s.set_worker_source_account(&w, Some(acc)).unwrap();
+    for n in 1..=UNAVAILABLE_CONFIRMATIONS {
+        let acc = acc(n);
+        let (w, _) = worker(&s, &format!("w{n}"));
+        s.set_worker_source_account(&w, Some(&acc)).unwrap();
         let a = s.claim(&w, t).unwrap().unwrap().assignment;
-        fail_down(&s, &w, a, Some(acc), t);
+        fail_down(&s, &w, a, Some(&acc), t);
         t += MAX_RETRY_AFTER_SECS as i64 + 1;
     }
     let j = s.job(&a_job(&s)).unwrap();

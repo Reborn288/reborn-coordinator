@@ -778,7 +778,8 @@ async fn link_down_is_reported_with_delay_and_worker_moves_on() {
         None,
     ));
 
-    // The dead job is failed with a long delay, not retried immediately.
+    // The dead job is reported down (for another account to re-check it at
+    // once), not failed and not retried by the same account.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let j = c
@@ -789,10 +790,10 @@ async fn link_down_is_reported_with_delay_and_worker_moves_on() {
                 .find(|j| j.link.ends_with("/dead"))
                 .unwrap();
             assert_ne!(j.state, "failed", "a first LINK_DOWN must not fail the job");
-            if j.state == "retrying" && j.not_before > api::now() {
+            if j.state == "retrying" && j.last_error.is_some() {
                 assert!(
-                    j.not_before >= api::now() + 5 * 60 * 60,
-                    "the coordinator was asked for a multi-hour delay: {j:?}"
+                    j.not_before <= api::now() + store::UNAVAILABLE_RECHECK_SECS as i64,
+                    "no wait for other accounts: {j:?}"
                 );
                 break;
             }
@@ -825,7 +826,8 @@ async fn link_down_is_reported_with_delay_and_worker_moves_on() {
         .into_iter()
         .find(|j| j.link.ends_with("/dead"))
         .unwrap();
-    assert_eq!(dead.attempts, 1, "no immediate retry: {dead:?}");
+    // claimed once; the first report of an account gives the attempt back
+    assert_eq!(dead.attempts, 0, "no immediate retry: {dead:?}");
     assert_eq!(dead.state, "retrying");
     stop.cancel();
     run.await.unwrap().unwrap();
