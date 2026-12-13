@@ -23,8 +23,6 @@ pub const KEY_TOPIC: &str = "telegram_stats_topic_id";
 /// Figures of the last scheduled summary (JSON [`Previous`]).
 const KEY_LAST: &str = "telegram_stats_last";
 
-/// Entries of the ranking remembered to compute gains and overtakes.
-const REMEMBERED: usize = 50;
 /// Shown time zone; UTC if the system lacks time zone data.
 const TIME_ZONE: &str = "Europe/Madrid";
 
@@ -73,6 +71,11 @@ pub struct Previous {
     pub total_bytes: u64,
     /// Ranking key → bytes and position.
     pub ranking: HashMap<String, PrevEntry>,
+    /// Whether `ranking` holds every entry, so a key missing from it is
+    /// someone who had uploaded nothing yet. Older summaries kept only the
+    /// first 50: there a missing key says nothing about the previous hour.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 impl Previous {
@@ -84,7 +87,6 @@ impl Previous {
             ranking: snap
                 .ranking_with_keys()
                 .iter()
-                .take(REMEMBERED)
                 .map(|(k, e)| {
                     (
                         k.clone(),
@@ -95,6 +97,7 @@ impl Previous {
                     )
                 })
                 .collect(),
+            complete: true,
         }
     }
 }
@@ -217,15 +220,20 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
         s.push('\n');
     }
 
-    // Who gained the most this hour, if it is not already the leader.
+    // Who gained the most this hour. Nobody can gain more than the whole
+    // community did, and without a baseline for an entry its gain is unknown.
     if let Some(p) = prev {
+        let community = snap.total_bytes_uploaded.saturating_sub(p.total_bytes);
         let best = snap
             .ranking_with_keys()
             .iter()
             .filter_map(|(k, e)| {
-                let gained = e
-                    .bytes_uploaded
-                    .saturating_sub(p.ranking.get(k).map_or(0, |b| b.bytes));
+                let before = match p.ranking.get(k) {
+                    Some(b) => b.bytes,
+                    None if p.complete => 0,
+                    None => return None,
+                };
+                let gained = e.bytes_uploaded.saturating_sub(before).min(community);
                 (gained > 0).then_some((gained, e))
             })
             .max_by_key(|(g, e)| (*g, std::cmp::Reverse(e.position)));

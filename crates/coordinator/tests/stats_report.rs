@@ -223,3 +223,59 @@ async fn sends_to_the_topic_once_per_hour() {
         );
     }
 }
+
+/// Someone entering the remembered ranking from further down gains only
+/// what they uploaded this hour, never their whole history.
+#[test]
+fn fastest_counts_only_this_hour_for_newcomers_from_below() {
+    let s = store();
+    links(&s, 60);
+    let first = worker(&s, "w0", Some("w0"));
+    upload(&s, &first, 2 * TB, T0 + 1);
+    for i in 1..55 {
+        let w = worker(&s, &format!("w{i}"), Some(&format!("w{i}")));
+        upload(&s, &w, 2 * TB, T0 + 1);
+    }
+    let rafa = worker(&s, "rafa", Some("rafa"));
+    upload(&s, &rafa, TB, T0 + 2);
+    let snap = s.community_report(T0 + 10, OFFLINE).unwrap();
+    let prev = Previous::of(&snap, T0);
+    assert!(prev.complete && prev.ranking.len() > 50, "{prev:?}");
+
+    upload(&s, &rafa, 3 * TB / 2, T0 + 3600);
+    upload(&s, &first, TB / 2, T0 + 3601);
+    let snap = s.community_report(T0 + 3602, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, Some(&prev), T0 + 3602);
+    assert!(
+        text.contains("Subido: <b>113,00 TB</b> (+2,00 TB)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("🔥 Más rápido esta hora: <b>rafa</b> (+1,50 TB)"),
+        "{text}"
+    );
+
+    // A summary saved by an older coordinator kept only the first 50: an
+    // entry missing from it has no known gain and is left out.
+    let mut legacy = prev.clone();
+    legacy.complete = false;
+    legacy.ranking.retain(|_, e| e.position <= 50);
+    assert!(
+        !legacy.ranking.values().any(|e| e.bytes == TB),
+        "{legacy:?}"
+    );
+    let text = stats_report::render(&snap, Some(&legacy), T0 + 3602);
+    assert!(
+        text.contains("🔥 Más rápido esta hora: <b>w0</b> (+500,00 GB)"),
+        "{text}"
+    );
+
+    // And no one can gain more than the whole community did.
+    let mut stale = prev;
+    stale.total_bytes = snap.total_bytes_uploaded - TB;
+    let text = stats_report::render(&snap, Some(&stale), T0 + 3602);
+    assert!(
+        text.contains("🔥 Más rápido esta hora: <b>rafa</b> (+1,00 TB)"),
+        "{text}"
+    );
+}
