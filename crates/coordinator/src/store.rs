@@ -3547,6 +3547,19 @@ impl Store {
             let manifest = serde_json::to_string(&(&req.manifest, &req.metadata, req.confidence))
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
             tx.execute("INSERT INTO local_publications(worker_id,job_id,nzb_id,manifest_json,title,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![worker_id,req.manifest.job_id,id,manifest,req.title,req.manifest.created_at])?;
+            // Counts for the ranking like a «Colaborar» job: one more job and
+            // what was posted (every NZB segment, PAR2 included). Only here,
+            // the first time: a replay of the same publication returns above.
+            let posted: u64 = nzb
+                .files
+                .iter()
+                .flat_map(|f| &f.segments)
+                .map(|s| s.bytes)
+                .fold(0u64, u64::saturating_add);
+            tx.execute(
+                "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_uploaded = bytes_uploaded + ?2 WHERE id = ?1",
+                params![worker_id, saturating_i64(posted)],
+            )?;
             // what the uploader confirmed: quality and audio languages
             let quality = req
                 .metadata
@@ -4668,6 +4681,16 @@ mod local_publication_tests {
             (publications, files, confidence.as_str(), state.as_str()),
             (1, 1, "unverified", "complete")
         );
+        // counted once for the ranking, like a «Colaborar» job: the NZB's
+        // posted bytes (10) and one job, not again on the replay
+        let (bytes, jobs): (i64, i64) = c
+            .query_row(
+                "SELECT bytes_uploaded, jobs_completed FROM workers WHERE id = ?1",
+                [&worker],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((bytes, jobs), (10, 1));
     }
 
     /// What the uploader confirmed (languages, quality) and what the worker
