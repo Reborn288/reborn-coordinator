@@ -949,17 +949,32 @@ pub struct JobFilter {
     pub kind: Option<Kind>,
 }
 
-/// `?1` state, `?2` search, `?3` kind.
-const JOB_FILTER: &str = "(?1 IS NULL OR state = ?1) AND (?2 IS NULL OR link LIKE '%' || ?2 || '%')
-    AND (?3 IS NULL OR kind = ?3)";
-
 impl JobFilter {
-    fn params(&self) -> (Option<&str>, Option<&str>, Option<&'static str>) {
-        (
-            self.state.as_deref(),
-            self.search.as_deref(),
-            self.kind.map(Kind::as_str),
-        )
+    /// The `WHERE` clause and its parameters, with only the conditions that
+    /// were asked for. `(?1 IS NULL OR state = ?1)`-style clauses cannot use
+    /// an index: every refresh of the admin's job list read all of `jobs`
+    /// (600k rows on a spinning disk, minutes) while holding the store.
+    fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        let (mut conds, mut args) = (vec![], vec![]);
+        if let Some(s) = &self.state {
+            conds.push("state = ?");
+            args.push(Value::Text(s.clone()));
+        }
+        if let Some(q) = &self.search {
+            conds.push("link LIKE '%' || ? || '%'");
+            args.push(Value::Text(q.clone()));
+        }
+        if let Some(k) = self.kind {
+            conds.push("kind = ?");
+            args.push(Value::Text(k.as_str().into()));
+        }
+        let filter = if conds.is_empty() {
+            "1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        (filter, args)
     }
 }
 
@@ -2046,28 +2061,23 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<JobRow>, i64), StoreError> {
+        let (filter, args) = f.sql();
         let c = self.conn.lock().unwrap();
         let total: i64 = c.query_row(
-            &format!("SELECT COUNT(*) FROM jobs WHERE {JOB_FILTER}"),
-            f.params(),
+            &format!("SELECT COUNT(*) FROM jobs WHERE {filter}"),
+            rusqlite::params_from_iter(args.iter()),
             |r| r.get(0),
         )?;
         let mut st = c.prepare(&format!(
-            "SELECT {} FROM jobs WHERE {JOB_FILTER}
-             ORDER BY created_at DESC, rowid DESC LIMIT ?4 OFFSET ?5",
+            "SELECT {} FROM jobs WHERE {filter}
+             ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
             *JOB_COLS
         ))?;
+        let mut page = args;
+        page.push(limit.clamp(1, 1000).into());
+        page.push(offset.max(0).into());
         let rows = st
-            .query_map(
-                params![
-                    f.state.as_deref(),
-                    f.search.as_deref(),
-                    f.kind.map(Kind::as_str),
-                    limit.clamp(1, 1000),
-                    offset.max(0)
-                ],
-                job_from_row,
-            )?
+            .query_map(rusqlite::params_from_iter(page.iter()), job_from_row)?
             .collect::<Result<_, _>>()?;
         Ok((rows, total))
     }
@@ -2280,10 +2290,13 @@ impl Store {
                 }
                 ids.len().min(MAX_BULK)
             }
-            JobSelection::Filter(f) => tx.execute(
-                &format!("INSERT INTO bulk_ids (id) SELECT id FROM jobs WHERE {JOB_FILTER}"),
-                f.params(),
-            )?,
+            JobSelection::Filter(f) => {
+                let (filter, args) = f.sql();
+                tx.execute(
+                    &format!("INSERT INTO bulk_ids (id) SELECT id FROM jobs WHERE {filter}"),
+                    rusqlite::params_from_iter(args.iter()),
+                )?
+            }
         };
         const IN_BULK: &str = "id IN (SELECT id FROM bulk_ids)";
         let done = match action {
@@ -5098,5 +5111,55 @@ mod repeated_flag_tests {
             "{plan:?}"
         );
         assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+    }
+
+    /// The admin's job list is refreshed every few seconds: without a text
+    /// search, neither its count nor its page may read the whole table.
+    #[test]
+    fn job_list_does_not_scan_the_table() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let c = store.conn.lock().unwrap();
+        let plan = |sql: &str, args: &[rusqlite::types::Value]| -> Vec<String> {
+            c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let filters = [
+            JobFilter::default(),
+            JobFilter {
+                state: Some("completed".into()),
+                ..Default::default()
+            },
+            JobFilter {
+                kind: Some(Kind::Series),
+                ..Default::default()
+            },
+            JobFilter {
+                state: Some("pending".into()),
+                kind: Some(Kind::Movie),
+                ..Default::default()
+            },
+        ];
+        for f in filters {
+            let (filter, args) = f.sql();
+            for sql in [
+                format!("SELECT COUNT(*) FROM jobs WHERE {filter}"),
+                format!(
+                    "SELECT id FROM jobs WHERE {filter} ORDER BY created_at DESC, rowid DESC LIMIT 100"
+                ),
+            ] {
+                let p = plan(&sql, &args);
+                assert!(
+                    p.iter()
+                        .all(|l| !l.starts_with("SCAN jobs") || l.contains("INDEX")),
+                    "{sql}: {p:?}"
+                );
+            }
+        }
     }
 }
