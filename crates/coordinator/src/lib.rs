@@ -10,6 +10,7 @@ pub mod media;
 pub mod newznab;
 pub mod nzb_storage;
 pub mod par2_repair;
+pub mod public_keys;
 pub mod replica;
 pub mod stats_report;
 pub mod store;

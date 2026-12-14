@@ -70,6 +70,12 @@ export const api = {
   revoke: (id: string) => req("POST", `/workers/${encodeURIComponent(id)}/revoke`),
   enroll: (label: string, ttl_hours: number) =>
     req<{ enrollment_token: string; expires_in_secs: number }>("POST", "/enrollment-tokens", { label, ttl_hours }),
+  apiKeys: () => req<ApiKey[]>("GET", "/api-keys"),
+  createApiKey: (v: ApiKeyInput) => req<{ key: ApiKey; api_key: string }>("POST", "/api-keys", v),
+  updateApiKey: (id: string, v: ApiKeyInput) => req<ApiKey>("PUT", `/api-keys/${encodeURIComponent(id)}`, v),
+  rotateApiKey: (id: string) => req<{ key: ApiKey; api_key: string }>("POST", `/api-keys/${encodeURIComponent(id)}/rotate`),
+  deleteApiKey: (id: string) => req("DELETE", `/api-keys/${encodeURIComponent(id)}`),
+  apiKeyUsage: (id: string, days = 30) => req<ApiKeyUsage[]>("GET", `/api-keys/${encodeURIComponent(id)}/usage?days=${days}`),
   catalog: (search?: string, confidence?: string, kind?: Kind, limit = 1000) => {
     const q = new URLSearchParams({ limit: String(limit) });
     if (kind) q.set("kind", kind);
@@ -123,6 +129,38 @@ export const api = {
   updateCheck: () => req<UpdateStatus>("POST", "/update/check"),
   updateApply: () => req<UpdateStatus>("POST", "/update/apply"),
 };
+
+/** Use of a public API key over one UTC day (`day` = days since 1970). */
+export interface ApiKeyUsage {
+  day: number;
+  searches: number;
+  lists: number;
+  grabs: number;
+  limited: number;
+}
+
+/** Settings of a public API key. */
+export interface ApiKeyInput {
+  name: string;
+  can_search: boolean;
+  can_get: boolean;
+  per_minute: number | null;
+  grabs_per_day: number | null;
+  disabled: boolean;
+  note: string | null;
+}
+
+export interface ApiKey extends ApiKeyInput {
+  id: string;
+  key_prefix: string;
+  created_at: number;
+  last_used_at: number | null;
+  last_ip: string | null;
+  last_ua: string | null;
+  today: ApiKeyUsage;
+  last_7_days: ApiKeyUsage;
+  last_30_days: ApiKeyUsage;
+}
 
 export interface UpdateStatus {
   current_version: string;

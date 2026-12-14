@@ -1,7 +1,8 @@
 //! Open, read-only Newznab-compatible API over the published catalog
 //! (`GET /api`), so existing Usenet tools and player add-ons can find NZBs
-//! by TMDB id, season and episode. No API key: `apikey` is accepted and
-//! ignored. Rate limited per IP in `crate::api`.
+//! by TMDB id, season and episode. Every request needs an API key
+//! (`apikey`, one per service, made in the admin panel; see
+//! [`crate::public_keys`]); the download links of the results carry it.
 //!
 //! Functions: `t=caps`, `t=search` (`q`), `t=movie` (`tmdbid`, `q`),
 //! `t=tvsearch` (`tmdbid`, `season`, `ep`, `q`) and `t=get` (`id`). Common:
@@ -24,6 +25,11 @@ pub enum NzError {
     IncorrectParameter(&'static str),
     NoSuchFunction,
     NoSuchItem,
+    IncorrectCredentials,
+    AccountSuspended,
+    InsufficientPrivileges,
+    RequestLimit,
+    DownloadLimit,
 }
 
 impl NzError {
@@ -33,6 +39,11 @@ impl NzError {
             NzError::IncorrectParameter(_) => 201,
             NzError::NoSuchFunction => 202,
             NzError::NoSuchItem => 300,
+            NzError::IncorrectCredentials => 100,
+            NzError::AccountSuspended => 101,
+            NzError::InsufficientPrivileges => 102,
+            NzError::RequestLimit => 500,
+            NzError::DownloadLimit => 501,
         }
     }
 
@@ -42,6 +53,11 @@ impl NzError {
             NzError::IncorrectParameter(p) => format!("Incorrect parameter ({p})"),
             NzError::NoSuchFunction => "No such function".into(),
             NzError::NoSuchItem => "No such item".into(),
+            NzError::IncorrectCredentials => "Incorrect user credentials".into(),
+            NzError::AccountSuspended => "Account suspended".into(),
+            NzError::InsufficientPrivileges => "Insufficient privileges/not authorized".into(),
+            NzError::RequestLimit => "Request limit reached".into(),
+            NzError::DownloadLimit => "Download limit reached".into(),
         }
     }
 
@@ -340,7 +356,15 @@ pub fn caps_xml() -> String {
 
 /// RSS result page. `base` is the public origin (`https://host`), used for
 /// the absolute NZB links clients need.
-pub fn results_xml(base: &str, items: &[PublicItem], offset: i64, total: i64) -> String {
+/// RSS results; the download links carry `apikey`, the caller's key (one
+/// this coordinator made, so URL-safe).
+pub fn results_xml(
+    base: &str,
+    apikey: &str,
+    items: &[PublicItem],
+    offset: i64,
+    total: i64,
+) -> String {
     let mut x = String::with_capacity(512 + items.len() * 1024);
     let _ = write!(
         x,
@@ -356,7 +380,7 @@ pub fn results_xml(base: &str, items: &[PublicItem], offset: i64, total: i64) ->
         base = esc(base),
     );
     for i in items {
-        let url = format!("{base}/api?t=get&id={}", i.nzb_id);
+        let url = format!("{base}/api?t=get&id={}&apikey={}", i.nzb_id, apikey);
         let [parent, sub] = categories(i.kind, i.quality.as_deref());
         let title = display_title(i);
         let _ = write!(
@@ -475,7 +499,7 @@ mod tests {
         i.video = m.video;
         i.audio_codecs = m.audio_codecs;
         i.subs = m.subs;
-        let x = results_xml("http://h", &[i], 0, 1);
+        let x = results_xml("http://h", "k", &[i], 0, 1);
         assert!(x.contains(r#"name="video" value="h265""#), "{x}");
         assert!(x.contains(r#"name="audio" value="TrueHD,AC3""#), "{x}");
         assert!(x.contains(r#"name="subs" value="spa,eng""#), "{x}");
@@ -578,11 +602,11 @@ mod tests {
 
     #[test]
     fn rss_is_escaped_and_complete() {
-        let x = results_xml("https://h.example", &[item()], 0, 1);
+        let x = results_xml("https://h.example", "rbk_x", &[item()], 0, 1);
         assert!(x.contains("<title>W.I.T.C.H. &amp; co (2004) S02E08 HD [fra,ita,spa]</title>"));
         assert!(x.contains("<newznab:attr name=\"language\" value=\"fra,ita,spa\"/>"));
         assert!(x.contains("<newznab:response offset=\"0\" total=\"1\"/>"));
-        assert!(x.contains("url=\"https://h.example/api?t=get&amp;id=abc234\""));
+        assert!(x.contains("url=\"https://h.example/api?t=get&amp;id=abc234&amp;apikey=rbk_x\""));
         assert!(x.contains("<newznab:attr name=\"tmdbid\" value=\"137\"/>"));
         assert!(x.contains("<newznab:attr name=\"metasource\" value=\"catalog\"/>"));
         assert!(x.contains("<newznab:attr name=\"season\" value=\"S02\"/>"));

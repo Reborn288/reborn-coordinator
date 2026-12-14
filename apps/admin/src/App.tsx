@@ -1,10 +1,11 @@
-import { Clapperboard, Home as HomeIcon, Languages, ListTodo, LogOut, Search, Settings as SettingsIcon, Users } from "lucide-react";
+import { Clapperboard, Home as HomeIcon, KeyRound, Languages, ListTodo, LogOut, Search, Settings as SettingsIcon, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Input, Label, Notice, cn } from "./components/ui";
 import UpdateButton from "./components/UpdateButton";
 import { api } from "./lib/api";
 import { toggleLanguage } from "./lib/i18n";
+import ApiKeys from "./pages/ApiKeys";
 import Catalog from "./pages/Catalog";
 import Dashboard from "./pages/Dashboard";
 import Jobs from "./pages/Jobs";
@@ -13,14 +14,15 @@ import SettingsPage from "./pages/Settings";
 import Workers from "./pages/Workers";
 import logo from "./assets/logo.png";
 
-export type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search" | "settings";
-const TABS: Tab[] = ["dashboard", "jobs", "workers", "catalog", "search", "settings"];
+export type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search" | "apikeys" | "settings";
+const TABS: Tab[] = ["dashboard", "jobs", "workers", "catalog", "search", "apikeys", "settings"];
 const ICONS: Record<Tab, typeof HomeIcon> = {
   dashboard: HomeIcon,
   jobs: ListTodo,
   workers: Users,
   catalog: Clapperboard,
   search: Search,
+  apikeys: KeyRound,
   settings: SettingsIcon,
 };
 
@@ -179,6 +181,7 @@ export default function App() {
           {tab === "workers" && <Workers />}
           {tab === "catalog" && <Catalog />}
           {tab === "search" && <SearchPage />}
+          {tab === "apikeys" && <ApiKeys />}
           {tab === "settings" && <SettingsPage />}
         </div>
       </main>

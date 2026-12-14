@@ -7,7 +7,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use reborn_protocol as proto;
 use serde::Deserialize;
@@ -23,9 +23,15 @@ pub const SESSION_TTL: i64 = 12 * 3600;
 /// coordinator does the work at most once per period, whatever the number
 /// of collaborators looking at it.
 pub const COMMUNITY_CACHE: Duration = Duration::from_secs(15);
-/// Requests per minute and IP to the open Newznab API (searches and NZB
-/// downloads together).
+/// Requests per minute to the public API (searches and NZB downloads
+/// together): per key by default (each key may have its own), and per IP for
+/// requests without a valid key.
 pub const PUBLIC_API_PER_MINUTE: u32 = 120;
+/// Requests per minute and address to any route (at most a sixth of it at
+/// once, see [`crate::public_keys::Buckets`]).
+pub const GLOBAL_PER_MINUTE: u32 = 600;
+/// How often the usage counted per API key is written to the database.
+pub const API_KEY_USAGE_FLUSH: Duration = Duration::from_secs(60);
 
 pub struct AppConfig {
     pub nzb_dir: PathBuf,
@@ -49,9 +55,13 @@ pub struct AppState {
     /// Last search results by (indexer, guid): the NZB URL (with API key)
     /// stays server-side.
     candidates: Mutex<HashMap<(String, String), reborn_indexers::Candidate>>,
-    limiter: RateLimiter,
-    /// Stricter per-IP limit for the open Newznab API (`GET /api`).
-    public_limiter: RateLimiter,
+    /// Every route, per address: [`GLOBAL_PER_MINUTE`] in short bursts.
+    limiter: crate::public_keys::Buckets<IpAddr>,
+    /// Per-IP limit of the public API for requests without a valid key
+    /// (keys have their own limit, see [`crate::public_keys`]).
+    public_limiter: crate::public_keys::Buckets<IpAddr>,
+    /// API keys of the public API, their limits and usage counters.
+    pub public_keys: crate::public_keys::PublicKeys,
     /// Downloads already counted today, for "popular" (see [`GrabSeen`]).
     grab_seen: GrabSeen,
     login_failures: RateLimiter,
@@ -214,8 +224,20 @@ fn bad(m: &str) -> ApiError {
 
 // ───────────── middleware ─────────────
 
+/// Whether `peer` may be the reverse proxy: loopback or a private network
+/// (same host, or a container network). A client that reaches the
+/// coordinator directly from the Internet cannot choose its own address with
+/// `X-Forwarded-For`, even with `trust_proxy` on.
+fn proxy_peer(peer: IpAddr) -> bool {
+    match peer.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
     if st.cfg.trust_proxy
+        && proxy_peer(peer.ip())
         && let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
@@ -236,7 +258,11 @@ async fn rate_limit(
     next: Next,
 ) -> Response {
     let ip = client_ip(&st, req.headers(), peer);
-    if !st.limiter.hit(ip) {
+    if st
+        .limiter
+        .hit(&crate::public_keys::limit_addr(ip), GLOBAL_PER_MINUTE)
+        .is_some()
+    {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "30")],
@@ -1722,7 +1748,157 @@ async fn check_nzb_now(
     ))
 }
 
-// ───────────── open Newznab API ─────────────
+// ───────────── API keys of the public API (admin) ─────────────
+
+/// A key with its usage, for the panel.
+#[derive(serde::Serialize)]
+struct ApiKeyView {
+    #[serde(flatten)]
+    key: crate::store::ApiKey,
+    today: crate::store::ApiKeyUsage,
+    last_7_days: crate::store::ApiKeyUsage,
+    last_30_days: crate::store::ApiKeyUsage,
+}
+
+/// Reloads the API keys from the database (after a change in the panel, so
+/// the change applies at once).
+pub async fn reload_api_keys(st: &AppState) -> Result<(), StoreError> {
+    let keys = st.store.run(|s| s.api_keys_by_hash()).await?;
+    st.public_keys.set_keys(keys);
+    Ok(())
+}
+
+async fn list_api_keys(State(st): State<Shared>) -> ApiResult<Json<Vec<ApiKeyView>>> {
+    if let Err(e) = flush_api_key_usage(&st).await {
+        tracing::warn!(error = %e, "could not write the API key usage");
+    }
+    let today = crate::store::public_day(now());
+    let (keys, usage) = st
+        .store
+        .run(move |s| Ok((s.list_api_keys()?, s.api_keys_usage_since(today - 29)?)))
+        .await?;
+    let mut sums: HashMap<String, [crate::store::ApiKeyUsage; 3]> = HashMap::new();
+    for (id, u) in usage {
+        let e = sums.entry(id).or_default();
+        if u.day == today {
+            e[0].add(&u);
+        }
+        if u.day > today - 7 {
+            e[1].add(&u);
+        }
+        e[2].add(&u);
+    }
+    Ok(Json(
+        keys.into_iter()
+            .map(|key| {
+                let [mut t, mut w, mut m] = sums.remove(&key.id).unwrap_or_default();
+                t.day = today;
+                w.day = today - 6;
+                m.day = today - 29;
+                ApiKeyView {
+                    key,
+                    today: t,
+                    last_7_days: w,
+                    last_30_days: m,
+                }
+            })
+            .collect(),
+    ))
+}
+
+async fn create_api_key(
+    State(st): State<Shared>,
+    Json(b): Json<crate::store::ApiKeyInput>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let n = now();
+    let (key, secret) = st.store.run(move |s| s.create_api_key(&b, n)).await?;
+    reload_api_keys(&st).await?;
+    Ok(Json(serde_json::json!({ "key": key, "api_key": secret })))
+}
+
+async fn update_api_key(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(b): Json<crate::store::ApiKeyInput>,
+) -> ApiResult<Json<crate::store::ApiKey>> {
+    let key = st.store.run(move |s| s.update_api_key(&id, &b)).await?;
+    reload_api_keys(&st).await?;
+    Ok(Json(key))
+}
+
+async fn rotate_api_key(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (key, secret) = st.store.run(move |s| s.rotate_api_key(&id)).await?;
+    reload_api_keys(&st).await?;
+    Ok(Json(serde_json::json!({ "key": key, "api_key": secret })))
+}
+
+async fn delete_api_key(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    st.store.run(move |s| s.delete_api_key(&id)).await?;
+    reload_api_keys(&st).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    days: Option<i64>,
+}
+
+/// Daily usage of a key over the last `days` (default 30), oldest first,
+/// with days without use as zeros.
+async fn api_key_usage(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<UsageQuery>,
+) -> ApiResult<Json<Vec<crate::store::ApiKeyUsage>>> {
+    if let Err(e) = flush_api_key_usage(&st).await {
+        tracing::warn!(error = %e, "could not write the API key usage");
+    }
+    let days = q
+        .days
+        .unwrap_or(30)
+        .clamp(1, crate::store::API_KEY_USAGE_RETENTION_DAYS);
+    let today = crate::store::public_day(now());
+    let from = today - days + 1;
+    let rows = st
+        .store
+        .run(move |s| {
+            s.api_key(&id)?;
+            s.api_key_usage(&id, from)
+        })
+        .await?;
+    let mut by_day: HashMap<i64, crate::store::ApiKeyUsage> =
+        rows.into_iter().map(|u| (u.day, u)).collect();
+    Ok(Json(
+        (from..=today)
+            .map(|day| {
+                by_day.remove(&day).unwrap_or(crate::store::ApiKeyUsage {
+                    day,
+                    ..Default::default()
+                })
+            })
+            .collect(),
+    ))
+}
+
+// ───────────── public API (Newznab and catalog lists) ─────────────
+
+/// The API key sent with a public request: `apikey` in the query, else the
+/// `X-Api-Key` header.
+fn sent_key<'a>(headers: &'a HeaderMap, query: Option<&'a str>) -> Option<&'a str> {
+    query
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+}
 
 /// Public origin for absolute links (`https://host`), from the request.
 fn public_base(st: &AppState, headers: &HeaderMap) -> String {
@@ -1769,6 +1945,7 @@ struct PublicListParams {
     kind: Option<String>,
     limit: Option<String>,
     offset: Option<String>,
+    apikey: Option<String>,
 }
 
 /// Default and largest page of the public lists.
@@ -1795,17 +1972,73 @@ async fn public_catalog_list(
     Query(p): Query<PublicListParams>,
 ) -> Response {
     use crate::media::Kind;
+    use crate::public_keys::{Refusal, Use};
     use crate::store::{ListKind, ListQuery};
     let ip = client_ip(&st, &headers, peer);
-    if !st.public_limiter.hit(ip) {
-        let mut r = public_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            serde_json::json!({"error": "request limit reached", "code": "rate_limited"}),
-        );
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return r;
-    }
+    let n = now();
+    let key = match st.public_keys.check(
+        sent_key(&headers, p.apikey.as_deref()),
+        Use::List,
+        n,
+        &ip.to_string(),
+        user_agent(&headers),
+    ) {
+        Ok(k) => k,
+        Err(refusal) => {
+            let unauthenticated = matches!(refusal, Refusal::Missing | Refusal::Unknown);
+            let (status, msg, code, wait) = match refusal {
+                _ if unauthenticated
+                    && st
+                        .public_limiter
+                        .hit(&crate::public_keys::limit_addr(ip), PUBLIC_API_PER_MINUTE)
+                        .is_some() =>
+                {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "request limit reached",
+                        "rate_limited",
+                        Some(60),
+                    )
+                }
+                Refusal::Missing => (
+                    StatusCode::UNAUTHORIZED,
+                    "an API key is required (apikey or X-Api-Key)",
+                    "api_key_required",
+                    None,
+                ),
+                Refusal::Unknown => (
+                    StatusCode::UNAUTHORIZED,
+                    "unknown API key",
+                    "api_key_invalid",
+                    None,
+                ),
+                Refusal::Disabled => (
+                    StatusCode::FORBIDDEN,
+                    "this API key is disabled",
+                    "api_key_disabled",
+                    None,
+                ),
+                Refusal::NotAllowed | Refusal::GrabLimit(_) => (
+                    StatusCode::FORBIDDEN,
+                    "this API key may not read the catalog",
+                    "api_key_forbidden",
+                    None,
+                ),
+                Refusal::RateLimited(w) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "request limit reached",
+                    "rate_limited",
+                    Some(w),
+                ),
+            };
+            let mut r = public_json(status, serde_json::json!({"error": msg, "code": code}));
+            if let Some(w) = wait {
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(w));
+            }
+            return r;
+        }
+    };
     let bad = |msg: &str| {
         public_json(
             StatusCode::BAD_REQUEST,
@@ -1842,8 +2075,9 @@ async fn public_catalog_list(
         offset,
     };
     let limit = q.limit;
-    match st.store.run(move |s| s.public_list(&q, now())).await {
+    match st.store.run(move |s| s.public_list(&q, n)).await {
         Ok((items, total)) => {
+            st.public_keys.count(&key.id, Use::List, n);
             let items: Vec<_> = items
                 .into_iter()
                 .map(|e| {
@@ -1896,17 +2130,64 @@ async fn newznab_api(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     use crate::newznab::{self as nz, NzError, Request as NzRequest};
+    use crate::public_keys::{Refusal, Use};
     let ip = client_ip(&st, &headers, peer);
-    if !st.public_limiter.hit(ip) {
-        let mut r = xml(
-            StatusCode::TOO_MANY_REQUESTS,
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"500\" description=\"Request limit reached\"/>\n".into(),
-        );
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return r;
-    }
-    let req = match nz::parse(&params) {
+    let parsed = nz::parse(&params);
+    let what = match &parsed {
+        Ok(NzRequest::Get { .. }) => Use::Grab,
+        Ok(NzRequest::Search { .. }) => Use::Search,
+        Ok(NzRequest::Caps) | Err(_) => Use::Caps,
+    };
+    let n = now();
+    let secret = sent_key(&headers, params.get("apikey").map(String::as_str));
+    let key = match st
+        .public_keys
+        .check(secret, what, n, &ip.to_string(), user_agent(&headers))
+    {
+        Ok(k) => k,
+        Err(refusal) => {
+            if matches!(refusal, Refusal::Missing | Refusal::Unknown)
+                && st
+                    .public_limiter
+                    .hit(&crate::public_keys::limit_addr(ip), PUBLIC_API_PER_MINUTE)
+                    .is_some()
+            {
+                let mut r = xml(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"500\" description=\"Request limit reached\"/>\n".into(),
+                );
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+                return r;
+            }
+            let (status, err, wait) = match refusal {
+                Refusal::Missing | Refusal::Unknown => {
+                    (StatusCode::OK, NzError::IncorrectCredentials, None)
+                }
+                Refusal::Disabled => (StatusCode::OK, NzError::AccountSuspended, None),
+                Refusal::NotAllowed => (StatusCode::OK, NzError::InsufficientPrivileges, None),
+                Refusal::RateLimited(w) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    NzError::RequestLimit,
+                    Some(w),
+                ),
+                Refusal::GrabLimit(w) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    NzError::DownloadLimit,
+                    Some(w),
+                ),
+            };
+            let mut r = xml(status, err.to_xml());
+            if let Some(w) = wait {
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(w));
+            }
+            return r;
+        }
+    };
+    // a valid key: its own secret goes into the download links
+    let secret = secret.unwrap_or_default().trim().to_string();
+    let req = match parsed {
         Ok(r) => r,
         Err(e) => return xml(StatusCode::OK, e.to_xml()),
     };
@@ -1925,7 +2206,7 @@ async fn newznab_api(
                             header::ACCESS_CONTROL_ALLOW_ORIGIN,
                             HeaderValue::from_static("*"),
                         );
-                        let n = now();
+                        st.public_keys.count(&key.id, Use::Grab, n);
                         if st.grab_seen.first(ip, &id, n)
                             && let Err(e) = st.store.run(move |s| s.record_grab(&id, n)).await
                         {
@@ -1945,7 +2226,11 @@ async fn newznab_api(
         NzRequest::Search { query, cats } => {
             let base = public_base(&st, &headers);
             if nz::asks_unsupported_id(&params) {
-                return xml(StatusCode::OK, nz::results_xml(&base, &[], query.offset, 0));
+                st.public_keys.count(&key.id, Use::Search, n);
+                return xml(
+                    StatusCode::OK,
+                    nz::results_xml(&base, &secret, &[], query.offset, 0),
+                );
             }
             let offset = query.offset;
             let res = if cats.is_empty() {
@@ -1974,10 +2259,13 @@ async fn newznab_api(
                     })
             };
             match res {
-                Ok((items, total)) => xml(
-                    StatusCode::OK,
-                    nz::results_xml(&base, &items, offset, total),
-                ),
+                Ok((items, total)) => {
+                    st.public_keys.count(&key.id, Use::Search, n);
+                    xml(
+                        StatusCode::OK,
+                        nz::results_xml(&base, &secret, &items, offset, total),
+                    )
+                }
                 Err(e) => ApiError::from(e).into_response(),
             }
         }
@@ -2038,6 +2326,10 @@ pub fn router(state: Shared) -> Router {
         .route("/workers", get(list_workers))
         .route("/workers/{id}/revoke", post(revoke_worker))
         .route("/enrollment-tokens", post(create_enrollment))
+        .route("/api-keys", get(list_api_keys).post(create_api_key))
+        .route("/api-keys/{id}", put(update_api_key).delete(delete_api_key))
+        .route("/api-keys/{id}/rotate", post(rotate_api_key))
+        .route("/api-keys/{id}/usage", get(api_key_usage))
         .route("/catalog", get(catalog))
         .route("/catalog/titles", get(catalog_titles))
         .route("/catalog/events", get(catalog_events))
@@ -2119,13 +2411,24 @@ pub fn state_with_tmdb(
     tmdb: crate::tmdb::TmdbEndpoint,
 ) -> Shared {
     let cfg_telegram = cfg.telegram.clone();
+    let public_keys = crate::public_keys::PublicKeys::new(PUBLIC_API_PER_MINUTE);
+    match store.api_keys_by_hash() {
+        Ok(keys) => public_keys.set_keys(keys),
+        Err(e) => tracing::error!(error = %e, "could not load the public API keys"),
+    }
+    let today = crate::store::public_day(now());
+    match store.api_keys_usage_since(today) {
+        Ok(rows) => public_keys.seed_grabs(today, rows.into_iter().map(|(id, u)| (id, u.grabs))),
+        Err(e) => tracing::error!(error = %e, "could not load today's API key usage"),
+    }
     Arc::new(AppState {
         store,
         cfg,
         indexers,
         candidates: Mutex::new(HashMap::new()),
-        limiter: RateLimiter::new(Duration::from_secs(60), 600),
-        public_limiter: RateLimiter::new(Duration::from_secs(60), PUBLIC_API_PER_MINUTE),
+        limiter: Default::default(),
+        public_limiter: Default::default(),
+        public_keys,
         grab_seen: GrabSeen::new(),
         login_failures: RateLimiter::new(Duration::from_secs(900), 5),
         login_failures_global: Mutex::new((Instant::now(), 0)),
@@ -2146,6 +2449,28 @@ pub fn state_with_tmdb(
                 .expect("coordinator updater initialization"),
         ),
     })
+}
+
+#[cfg(test)]
+mod proxy_peer_tests {
+    use super::proxy_peer;
+
+    #[test]
+    fn only_local_peers_may_forward_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.2",
+            "172.18.0.3",
+            "192.168.1.9",
+            "::1",
+            "fd00::1",
+        ] {
+            assert!(proxy_peer(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["77.90.8.196", "8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!proxy_peer(ip.parse().unwrap()), "{ip}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2315,6 +2640,41 @@ pub fn spawn_tmdb_filler(state: &Shared) -> Option<tokio::task::JoinHandle<()>> 
         client,
         Arc::clone(&state.tmdb_wake),
     ))
+}
+
+/// Writes the usage counted per API key since the last call. Counters that
+/// cannot be written are kept for the next try.
+pub async fn flush_api_key_usage(st: &AppState) -> Result<(), StoreError> {
+    let batches = st.public_keys.take_usage();
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let today = crate::store::public_day(now());
+    let kept = batches.clone();
+    match st
+        .store
+        .run(move |s| s.record_api_key_usage(&batches, today))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            st.public_keys.restore_usage(kept);
+            Err(e)
+        }
+    }
+}
+
+/// Writes the API key usage every [`API_KEY_USAGE_FLUSH`].
+pub fn spawn_api_key_usage_flush(state: &Shared) -> tokio::task::JoinHandle<()> {
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(API_KEY_USAGE_FLUSH).await;
+            if let Err(e) = flush_api_key_usage(&st).await {
+                tracing::warn!(error = %e, "could not write the API key usage");
+            }
+        }
+    })
 }
 
 /// Starts the hourly Telegram summary (idle until it is configured).

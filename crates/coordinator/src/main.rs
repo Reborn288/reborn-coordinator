@@ -258,6 +258,7 @@ async fn run() -> Result<(), String> {
     let _tmdb = api::spawn_tmdb_filler(&state);
     let _replica = api::spawn_replica_checker(&state);
     let _stats = api::spawn_stats_report(&state);
+    let _api_key_usage = api::spawn_api_key_usage_flush(&state);
     let _updater = state
         .updater
         .spawn_auto_loop(|| true, tokio_util::sync::CancellationToken::new());

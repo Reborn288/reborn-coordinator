@@ -793,8 +793,38 @@ BEGIN
        AND state IN ('pending','retrying');
 END;
 "#,
+    // API keys of the public API (one per service) and their daily usage.
+    r#"
+CREATE TABLE api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    can_search INTEGER NOT NULL DEFAULT 1,
+    can_get INTEGER NOT NULL DEFAULT 1,
+    per_minute INTEGER,
+    grabs_per_day INTEGER,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    last_ip TEXT,
+    last_ua TEXT
+);
+CREATE TABLE api_key_usage (
+    key_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    searches INTEGER NOT NULL DEFAULT 0,
+    lists INTEGER NOT NULL DEFAULT 0,
+    grabs INTEGER NOT NULL DEFAULT 0,
+    limited INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (key_id, day)
+) WITHOUT ROWID;
+CREATE INDEX api_key_usage_day ON api_key_usage(day);
+"#,
 ];
 
+mod api_keys;
 mod catalog_titles;
 mod content_meta;
 mod external_nzb;
@@ -807,6 +837,10 @@ mod spools;
 mod tmdb;
 mod upload_speed;
 mod uploaders;
+pub use api_keys::{
+    API_KEY_MAX_PER_MINUTE, API_KEY_USAGE_RETENTION_DAYS, ApiKey, ApiKeyInput, ApiKeyUsage,
+    ApiKeyUsageBatch,
+};
 pub use catalog_titles::{CatalogFilter, MAX_TITLES_PER_PAGE};
 pub use content_meta::{
     DEFAULT_DISPATCH_MIX, KEY_DISPATCH_MIX, MetaImportReport, UnavailableReset, genre_id,
@@ -4966,7 +5000,12 @@ mod repeated_flag_tests {
     /// its triggers must use the very same expression.
     #[test]
     fn migration_uses_the_repeated_expression() {
-        let migration = squash(MIGRATIONS.last().unwrap());
+        let migration = squash(
+            MIGRATIONS
+                .iter()
+                .find(|m| m.contains("CREATE TRIGGER catalog_repeated_delete"))
+                .unwrap(),
+        );
         let inner = squash(REPEATED);
         assert!(migration.contains(&inner));
         // backfill + 2 per two-key trigger + 1 per one-key trigger

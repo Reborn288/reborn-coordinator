@@ -167,6 +167,8 @@ struct AdminClient {
     http: reqwest::Client,
     cookie: String,
     csrf: String,
+    /// Key of the public API.
+    api_key: String,
     state: api::Shared,
     _dir: tempfile::TempDir,
     _task: tokio::task::JoinHandle<()>,
@@ -178,6 +180,20 @@ impl AdminClient {
         let dir = tempfile::tempdir().unwrap();
         let nzb_dir = dir.path().join("nzb");
         let st = Store::open(&dir.path().join("coord.db"), QueueSettings::default()).unwrap();
+        let (_, api_key) = st
+            .create_api_key(
+                &reborn_coordinator::store::ApiKeyInput {
+                    name: "tests".into(),
+                    can_search: true,
+                    can_get: true,
+                    per_minute: None,
+                    grabs_per_day: None,
+                    disabled: false,
+                    note: None,
+                },
+                1,
+            )
+            .unwrap();
         let salt = [9u8; 16];
         let state = api::state(
             st,
@@ -220,6 +236,7 @@ impl AdminClient {
             http,
             cookie,
             csrf,
+            api_key,
             state,
             _dir: dir,
             _task: task,
@@ -267,7 +284,7 @@ impl AdminClient {
     async fn newznab(&self, query: &str) -> (u16, String) {
         let r = self
             .http
-            .get(format!("{}/api?{query}", self.base))
+            .get(format!("{}/api?{query}&apikey={}", self.base, self.api_key))
             .send()
             .await
             .unwrap();

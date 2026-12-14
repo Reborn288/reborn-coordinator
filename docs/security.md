@@ -8,6 +8,7 @@
 | URLs de descarga firmadas | equivalen a credenciales | tratadas como `Secret`; redacción de rutas/queries de toda URL en logs |
 | Token del worker | suplantación ante el coordinador | 256 bits aleatorios, sólo su SHA-256 en BD, revocable |
 | Lease token | worker caducado publicando/completando | fencing: assignment + hash del token + estado activo + no caducado, en la misma transacción |
+| API pública (`/api`, `/api/v1/public/catalog/*`) | rastreo masivo del catálogo, abuso por un servicio | clave obligatoria por servicio (`rbk_…`, 256 bits, sólo su SHA-256 en BD, revocable y rotable desde el panel), ámbito (buscar/listar, descargar), límite por minuto y descargas por día por clave; sin clave válida, límite por IP |
 | Panel admin | fuerza bruta, CSRF, XSS | 5 intentos/15 min por IP, cookie HttpOnly SameSite=Strict, cabecera CSRF obligatoria en escrituras, React escapa la salida, CSP estricta |
 | Interfaz web del worker | acceso por red, fuerza bruta, CSRF y DNS rebinding | loopback por defecto, contraseña obligatoria fuera de loopback, sesiones con caducidad, validación de `Host` y `Origin`, y cabecera CSRF para todos los POST |
 | Worker | coordinador malicioso | el protocolo sólo transporta enlaces y límites recomendados (sólo pueden bajar los locales); no hay comandos, rutas ni credenciales; consentimiento explícito y abandono en cualquier momento |
@@ -113,3 +114,33 @@ regresión:
 - El manifiesto privado contiene los nombres originales: debe protegerse.
 - El coordinador no implementa TLS propio: debe ir detrás de un proxy HTTPS.
 - Ver casos de duplicado residuales en docs/architecture.md.
+
+## API pública y claves por servicio
+
+`GET /api` (Newznab) y `GET /api/v1/public/catalog/{recent,new,popular}`
+sólo responden con una clave creada en el panel (pestaña **API**), una por
+servicio: `apikey=CLAVE` en la consulta o cabecera `X-Api-Key: CLAVE`. Los
+enlaces de descarga de los resultados Newznab llevan la clave de quien
+buscó.
+
+- La clave se muestra una sola vez al crearla o rotarla; en la base sólo se
+  guarda su SHA-256 y un prefijo de 8 caracteres para reconocerla.
+- Errores Newznab: sin clave o desconocida `100`, desactivada `101`, sin
+  permiso `102`, límite por minuto `500` y descargas del día `501` (estos dos
+  con HTTP 429 y `Retry-After`). En las listas: 401 `api_key_required` /
+  `api_key_invalid`, 403 `api_key_disabled` / `api_key_forbidden`, 429.
+- Límite por clave: 120 peticiones/min por defecto (configurable de 1 a
+  600) y, opcionalmente, descargas de NZB por día UTC. Las peticiones sin
+  clave válida cuentan contra un límite por IP de 120/min.
+- Todos los límites por minuto (por clave, por IP sin clave y el global de
+  600/min por IP en todas las rutas) son cubos de fichas: como mucho una
+  sexta parte de golpe (20 de 120, 100 de 600) y luego el ritmo constante
+  (2/s y 10/s). Antes eran ventanas fijas de un minuto, que dejaban pasar
+  todo el minuto en un segundo (y el doble en el cambio de minuto).
+- IPv6 cuenta por /64. `X-Forwarded-For` (con `REBORN_TRUST_PROXY`) solo se
+  acepta si la conexión viene de loopback o de una red privada (el proxy).
+- Uso por clave y día UTC (búsquedas, páginas de listas, descargas y
+  rechazos por límite), última vez, última IP y `User-Agent`. Se cuenta en
+  memoria y se escribe cada minuto (y antes de que el panel lo lea): un
+  reinicio puede perder como mucho el último minuto. Se guardan 90 días.
+- "Populares" sigue contando como mucho una descarga por IP, NZB y día.

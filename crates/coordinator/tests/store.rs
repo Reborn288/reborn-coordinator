@@ -1411,8 +1411,8 @@ fn migration_adds_not_before_to_an_existing_database() {
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         let prev = reborn_coordinator::store::MIGRATIONS;
         // before `not_before`, the per-account down reports and the
-        // closed-round shard cleanup
-        let prev = &prev[..prev.len() - 3];
+        // closed-round shard cleanup (and every later migration)
+        let prev = &prev[..prev.len() - 4];
         Migrations::new(prev.iter().map(|m| M::up(m)).collect())
             .to_latest(&mut conn)
             .unwrap();
