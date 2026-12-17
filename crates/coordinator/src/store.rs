@@ -1341,12 +1341,17 @@ struct Readers {
 /// WAL (when SQLite's own automatic checkpoint lets it start over, the file
 /// is truncated back to this size instead of staying at its peak), memory-mapped reads, a larger page cache and
 /// in-memory temporary b-trees for sorts.
-fn tune(conn: &Connection) -> Result<(), rusqlite::Error> {
+/// Per-connection settings. Only the writer gets a large page cache: each
+/// reader's would be memory taken from the operating system's file cache,
+/// which all connections share (with 64 MB per connection, 0.1.51 grew past
+/// 1.6 GB on a 3.8 GB server and the disk got busier). Sorts and temporary
+/// tables spill to a file instead of growing in memory.
+fn tune(conn: &Connection, writer: bool) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
     conn.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
-    conn.pragma_update(None, "cache_size", -64 * 1024)?;
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let cache_mb = if writer { 32 } else { 8 };
+    conn.pragma_update(None, "cache_size", -cache_mb * 1024)?;
     Ok(())
 }
 
@@ -1511,7 +1516,7 @@ impl Store {
         let mut conns = Vec::with_capacity(readers);
         for _ in 0..readers {
             let c = Connection::open(path)?;
-            tune(&c)?;
+            tune(&c, false)?;
             // Belt and braces: a statement on a reader can never write.
             c.pragma_update(None, "query_only", "ON")?;
             conns.push(Mutex::new(c));
@@ -1531,7 +1536,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        tune(&conn)?;
+        tune(&conn, true)?;
         Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect()).to_latest(&mut conn)?;
         // No ANALYZE here: on a cold spinning disk it read sample pages of
         // every index for minutes before the coordinator could listen (the
