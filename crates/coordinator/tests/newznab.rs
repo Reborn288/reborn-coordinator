@@ -1,5 +1,5 @@
-//! Public Newznab API (`GET /api`) over HTTP: search by TMDB id, season and
-//! episode, download, unreviewed entries listed, API keys and their limits.
+//! Public Newznab API (`GET /api`) over HTTP: search by TMDB, TVDB or IMDb
+//! id, season and episode, download, unreviewed entries listed, API keys and their limits.
 
 use reborn_coordinator::media::{Kind, MediaMeta};
 use reborn_coordinator::tmdb::{Fetched, TitleInfo, Wanted};
@@ -203,9 +203,11 @@ async fn open_newznab_api() {
     assert_eq!(count_items(&x), 4);
 
     // ids we do not index return nothing rather than everything
+    let (_, x) = get(&s, "t=tvsearch&tvmazeid=99").await;
+    assert_eq!(count_items(&x), 0);
+    // an IMDb / TVDB id nothing carries yet finds nothing either
     let (_, x) = get(&s, "t=movie&imdbid=tt0133093").await;
     assert_eq!(count_items(&x), 0);
-
     // latest, paginated; the unreviewed NZB is listed too
     let (_, x) = get(&s, "t=search&limit=2&offset=1").await;
     assert_eq!(count_items(&x), 2);
@@ -241,6 +243,87 @@ async fn open_newznab_api() {
         }
     }
     assert!(limited, "the public API must be rate limited");
+}
+
+#[tokio::test]
+async fn search_by_tvdb_and_imdb_ids() {
+    let (s, ids) = start().await;
+    let (_, x) = get(&s, "t=tvsearch&tvdbid=555").await;
+    assert_eq!(count_items(&x), 0);
+
+    // one entry linking a TVDB / IMDb id to a TMDB title makes the whole
+    // title findable by it
+    let st = &s.state.store;
+    let row = |nzb: &str| {
+        st.catalog_in(None, None, None, 1000)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.nzb_id == nzb)
+            .unwrap()
+            .id
+    };
+    st.set_catalog_external_ids(row(&ids[0]), Some(555), None)
+        .unwrap();
+    st.set_catalog_external_ids(row(&ids[3]), None, Some("tt0133093"))
+        .unwrap();
+    let (_, x) = get(&s, "t=tvsearch&tvdbid=555").await;
+    assert_eq!(count_items(&x), 4, "{x}");
+    let (_, x) = get(&s, "t=tvsearch&tvdbid=555&season=2&ep=9").await;
+    assert_eq!(count_items(&x), 1, "{x}");
+    assert!(x.contains(&ids[1]));
+    // several ids: any of them
+    let (_, x) = get(&s, "t=tvsearch&tmdbid=1&tvdbid=555&season=3").await;
+    assert_eq!(count_items(&x), 1, "{x}");
+    let (_, x) = get(&s, "t=movie&imdbid=0133093").await;
+    assert_eq!(count_items(&x), 1, "{x}");
+    assert!(
+        x.contains("<newznab:attr name=\"imdb\" value=\"0133093\"/>"),
+        "{x}"
+    );
+    // TMDB and IMDb ids of a film and a series never mix
+    let (_, x) = get(&s, "t=tvsearch&imdbid=tt0133093").await;
+    assert_eq!(count_items(&x), 0, "{x}");
+
+    // a series TMDB does not have: published by its TVDB id alone
+    let lone = st
+        .import_nzb(
+            &nzb("f"),
+            "manual_import",
+            None,
+            "probable",
+            &s.state.cfg.nzb_dir,
+            6_000,
+        )
+        .unwrap();
+    let lone_row = row(&lone);
+    st.apply_catalog_identification(
+        lone_row,
+        Some(Kind::Series),
+        None,
+        Some(1),
+        Some(3),
+        None,
+        "tvdbid_tag",
+        "confirmed",
+        &[],
+        "identified",
+        None,
+        6_000,
+    )
+    .unwrap();
+    st.set_catalog_external_ids(lone_row, Some(102621), None)
+        .unwrap();
+    let (_, x) = get(&s, "t=tvsearch&tvdbid=102621&season=1&ep=3").await;
+    assert_eq!(count_items(&x), 1, "{x}");
+    assert!(x.contains("<title>TVDB 102621 S01E03</title>"), "{x}");
+    assert!(
+        x.contains("<newznab:attr name=\"tvdbid\" value=\"102621\"/>"),
+        "{x}"
+    );
+    assert!(!x.contains("name=\"tmdbid\""), "{x}");
+    // and listed among the newest
+    let (_, x) = get(&s, "t=search&limit=1").await;
+    assert!(x.contains(&lone), "{x}");
 }
 
 async fn list(s: &Srv, path: &str) -> (u16, Option<String>, serde_json::Value) {
@@ -363,6 +446,8 @@ fn public_search_pages_cover_the_catalog_in_order() {
                     &store::PublicQuery {
                         kind: None,
                         tmdb_id: None,
+                        tvdb_id: None,
+                        imdb_id: None,
                         season: None,
                         episode: None,
                         title: title.clone(),

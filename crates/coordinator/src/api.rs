@@ -2225,7 +2225,10 @@ async fn newznab_api(
         }
         NzRequest::Search { query, cats } => {
             let base = public_base(&st, &headers);
+            // what clients ask (ids, season…), to see which ids they send
+            let asked = nz::search_log_line(&params);
             if nz::asks_unsupported_id(&params) {
+                tracing::info!(target: "newznab", key = %key.name, total = 0, unsupported = true, "search {asked}");
                 st.public_keys.count(&key.id, Use::Search, n);
                 return xml(
                     StatusCode::OK,
@@ -2260,6 +2263,7 @@ async fn newznab_api(
             };
             match res {
                 Ok((items, total)) => {
+                    tracing::info!(target: "newznab", key = %key.name, total, "search {asked}");
                     st.public_keys.count(&key.id, Use::Search, n);
                     xml(
                         StatusCode::OK,

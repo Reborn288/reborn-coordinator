@@ -1,11 +1,12 @@
 //! Open, read-only Newznab-compatible API over the published catalog
 //! (`GET /api`), so existing Usenet tools and player add-ons can find NZBs
-//! by TMDB id, season and episode. Every request needs an API key
+//! by TMDB, TVDB or IMDb id, season and episode. Every request needs an API key
 //! (`apikey`, one per service, made in the admin panel; see
 //! [`crate::public_keys`]); the download links of the results carry it.
 //!
-//! Functions: `t=caps`, `t=search` (`q`), `t=movie` (`tmdbid`, `q`),
-//! `t=tvsearch` (`tmdbid`, `season`, `ep`, `q`) and `t=get` (`id`). Common:
+//! Functions: `t=caps`, `t=search` (`q`), `t=movie` (`tmdbid`, `imdbid`,
+//! `q`), `t=tvsearch` (`tmdbid`, `tvdbid`, `imdbid`, `season`, `ep`, `q`) and
+//! `t=get` (`id`). Several ids in one search match any of them. Common:
 //! `cat`, `limit` (max [`MAX_LIMIT`]), `offset`.
 
 use crate::media::Kind;
@@ -104,6 +105,21 @@ fn number(
     }
 }
 
+/// `tt0077094` / `0077094` → `tt0077094`.
+fn imdb(p: &HashMap<String, String>) -> Result<Option<String>, NzError> {
+    match param(p, "imdbid") {
+        None => Ok(None),
+        Some(v) => {
+            let digits = v.strip_prefix("tt").unwrap_or(v);
+            if (1..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+                Ok(Some(format!("tt{digits}")))
+            } else {
+                Err(NzError::IncorrectParameter("imdbid"))
+            }
+        }
+    }
+}
+
 /// `S01` / `1` → 1; `ep` may also be `E02` / `2`.
 fn season_or_episode(
     p: &HashMap<String, String>,
@@ -159,12 +175,15 @@ pub fn parse(p: &HashMap<String, String>) -> Result<Request, NzError> {
             let (mut query, cats) = base()?;
             query.kind = Some(Kind::Movie);
             query.tmdb_id = number(p, "tmdbid", 99_999_999)?;
+            query.imdb_id = imdb(p)?;
             Ok(Request::Search { query, cats })
         }
         "tvsearch" | "tv" => {
             let (mut query, cats) = base()?;
             query.kind = Some(Kind::Series);
             query.tmdb_id = number(p, "tmdbid", 99_999_999)?;
+            query.tvdb_id = number(p, "tvdbid", 999_999_999)?;
+            query.imdb_id = imdb(p)?;
             query.season = season_or_episode(p, "season", 999)?;
             query.episode = season_or_episode(p, "ep", 9_999)?;
             Ok(Request::Search { query, cats })
@@ -185,15 +204,56 @@ pub fn parse(p: &HashMap<String, String>) -> Result<Request, NzError> {
     }
 }
 
-/// True when a query that only uses ids we don't index (imdbid, tvdbid…)
-/// must return nothing rather than the newest items.
+/// True when a query that only uses ids we don't index (tvrage, tvmaze,
+/// trakt, or `tvdbid` in a movie search) must return nothing rather than the
+/// newest items.
 pub fn asks_unsupported_id(p: &HashMap<String, String>) -> bool {
     let has = |k: &str| param(p, k).is_some();
-    let ours = has("tmdbid") || has("q");
+    let tv = matches!(param(p, "t"), Some("tvsearch" | "tv"));
+    let ours = has("tmdbid") || has("q") || has("imdbid") || (tv && has("tvdbid"));
     !ours
-        && ["imdbid", "tvdbid", "rid", "tvmazeid", "traktid"]
+        && ["tvdbid", "rid", "tvmazeid", "traktid"]
             .iter()
             .any(|k| has(k))
+}
+
+/// Parameters a search is logged with, values included.
+const LOGGED_PARAMS: [&str; 13] = [
+    "t", "q", "tmdbid", "tvdbid", "imdbid", "rid", "tvmazeid", "traktid", "season", "ep", "cat",
+    "limit", "offset",
+];
+
+/// What a search asked, for the log: the known parameters with their
+/// values (clipped), then the names alone of any other parameter. Never the
+/// key (`apikey`) or any value it does not know.
+pub fn search_log_line(p: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    for k in LOGGED_PARAMS {
+        if let Some(v) = param(p, k) {
+            let v: String = v.chars().take(100).collect();
+            let _ = write!(out, "{}{k}={v:?}", if out.is_empty() { "" } else { " " });
+        }
+    }
+    let mut others: Vec<&str> = p
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "apikey" && !LOGGED_PARAMS.contains(k))
+        .collect();
+    if !others.is_empty() {
+        others.sort_unstable();
+        let names: Vec<String> = others
+            .iter()
+            .take(10)
+            .map(|k| k.chars().take(32).filter(|c| !c.is_control()).collect())
+            .collect();
+        let _ = write!(
+            out,
+            "{}other={}",
+            if out.is_empty() { "" } else { " " },
+            names.join(",")
+        );
+    }
+    out
 }
 
 /// Newznab sub-category from our quality label.
@@ -260,7 +320,11 @@ pub fn matches_cats(item: &PublicItem, cats: &[u32]) -> bool {
 pub fn display_title(i: &PublicItem) -> String {
     let mut t = match &i.title {
         Some(name) => name.clone(),
-        None => format!("TMDB {}", i.tmdb_id),
+        None => match (i.tmdb_id, i.tvdb_id) {
+            (Some(id), _) => format!("TMDB {id}"),
+            (None, Some(id)) => format!("TVDB {id}"),
+            (None, None) => "?".into(),
+        },
     };
     if let Some(y) = i.year {
         let _ = write!(t, " ({y})");
@@ -346,7 +410,9 @@ fn rfc_date(unix: i64) -> String {
         .unwrap_or_default()
 }
 
-/// `t=caps`.
+/// `t=caps`. `tvdbid` and `imdbid` are accepted but not announced: few
+/// entries carry them yet, and clients that see them (Sonarr, Prowlarr) may
+/// search by them alone and miss everything found only by `tmdbid`.
 pub fn caps_xml() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -431,9 +497,19 @@ pub fn results_xml(
             attr("category", &sub.to_string());
         }
         attr("size", &i.size.to_string());
-        attr("tmdbid", &i.tmdb_id.to_string());
+        if let Some(id) = i.tmdb_id {
+            attr("tmdbid", &id.to_string());
+        }
+        if let Some(id) = i.tvdb_id {
+            attr("tvdbid", &id.to_string());
+        }
+        if let Some(id) = &i.imdb_id {
+            // Newznab's `imdb` attribute carries the digits alone
+            attr("imdb", id.trim_start_matches("tt"));
+        }
         if let Some(src) = &i.meta_source {
-            // `catalog`: TMDB does not know this id; the title is ours
+            // `catalog`: TMDB does not know this id, the title is ours;
+            // `folder`: no TMDB id, the title is the uploader's folder
             attr("metasource", src);
         }
         if let Some(s) = i.season {
@@ -489,7 +565,9 @@ mod tests {
         PublicItem {
             nzb_id: "abc234".into(),
             kind: Kind::Series,
-            tmdb_id: 137,
+            tmdb_id: Some(137),
+            tvdb_id: None,
+            imdb_id: None,
             season: Some(2),
             episode: Some(8),
             resolution: Some("HD".into()),
@@ -652,14 +730,71 @@ mod tests {
     }
 
     #[test]
+    fn search_log_line_keeps_the_key_out() {
+        let line = search_log_line(&q(&[
+            ("t", "tvsearch"),
+            ("imdbid", "tt0077094"),
+            ("tvdbid", "84339"),
+            ("season", "1"),
+            ("ep", "2"),
+            ("apikey", "rbk_secret"),
+            ("extended", "1"),
+            ("o", "json"),
+        ]));
+        assert_eq!(
+            line,
+            r#"t="tvsearch" tvdbid="84339" imdbid="tt0077094" season="1" ep="2" other=extended,o"#
+        );
+        assert!(!line.contains("rbk_secret"));
+        assert!(!line.contains("apikey"));
+    }
+
+    #[test]
+    fn parses_other_ids() {
+        let Ok(Request::Search { query, .. }) = parse(&q(&[
+            ("t", "tvsearch"),
+            ("tvdbid", "102621"),
+            ("imdbid", "0077094"),
+            ("season", "1"),
+        ])) else {
+            panic!("not a search");
+        };
+        assert_eq!(query.tvdb_id, Some(102621));
+        assert_eq!(query.imdb_id.as_deref(), Some("tt0077094"));
+        assert_eq!(query.tmdb_id, None);
+        let Ok(Request::Search { query, .. }) = parse(&q(&[
+            ("t", "movie"),
+            ("imdbid", "tt0133093"),
+            ("tvdbid", "5"),
+        ])) else {
+            panic!("not a search");
+        };
+        assert_eq!(query.imdb_id.as_deref(), Some("tt0133093"));
+        assert_eq!(query.tvdb_id, None, "films have no TVDB id");
+        assert_eq!(
+            parse(&q(&[("t", "movie"), ("imdbid", "tt12x")])),
+            Err(NzError::IncorrectParameter("imdbid"))
+        );
+    }
+
+    #[test]
     fn unsupported_ids_return_nothing() {
         assert!(asks_unsupported_id(&q(&[
+            ("t", "tvsearch"),
+            ("tvmazeid", "1")
+        ])));
+        assert!(asks_unsupported_id(&q(&[("t", "movie"), ("tvdbid", "1")])));
+        assert!(!asks_unsupported_id(&q(&[
             ("t", "movie"),
             ("imdbid", "tt1")
         ])));
         assert!(!asks_unsupported_id(&q(&[
-            ("t", "movie"),
-            ("imdbid", "tt1"),
+            ("t", "tvsearch"),
+            ("tvdbid", "102621")
+        ])));
+        assert!(!asks_unsupported_id(&q(&[
+            ("t", "tvsearch"),
+            ("tvmazeid", "1"),
             ("tmdbid", "5")
         ])));
         assert!(!asks_unsupported_id(&q(&[("t", "search")])));

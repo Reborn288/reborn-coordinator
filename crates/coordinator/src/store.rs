@@ -822,6 +822,20 @@ CREATE TABLE api_key_usage (
 ) WITHOUT ROWID;
 CREATE INDEX api_key_usage_day ON api_key_usage(day);
 "#,
+    // Other ids of a catalog entry, so titles TMDB does not have (or not yet)
+    // can still be published and searched: TVDB from the uploader's
+    // manifest or a `[tvdbid=…]` tag, IMDb (`tt…`) from a tag.
+    r#"
+ALTER TABLE catalog_files ADD COLUMN tvdb_id INTEGER;
+ALTER TABLE catalog_files ADD COLUMN imdb_id TEXT;
+UPDATE catalog_files SET tvdb_id = s.tvdb
+  FROM (SELECT nzb_id, CAST(json_extract(manifest_json, '$[1].tvdb_id') AS INTEGER) AS tvdb
+          FROM local_publications
+         WHERE json_extract(manifest_json, '$[1].tvdb_id') IS NOT NULL) AS s
+ WHERE catalog_files.nzb_id = s.nzb_id;
+CREATE INDEX catalog_tvdb ON catalog_files(tvdb_id, season, episode) WHERE tvdb_id IS NOT NULL;
+CREATE INDEX catalog_imdb ON catalog_files(imdb_id) WHERE imdb_id IS NOT NULL;
+"#,
 ];
 
 mod api_keys;
@@ -1163,6 +1177,8 @@ pub struct CatalogPendingItem {
     pub media_info: Option<reborn_protocol::FileMediaInfo>,
     pub match_source: Option<String>,
     pub normalized_name: Option<String>,
+    /// TVDB id sent by the uploader (or found earlier in a tag).
+    pub tvdb_id: Option<i64>,
 }
 
 /// Cached TMDB metadata used to compute Palantir `normalized_name` and check duration.
@@ -3654,7 +3670,12 @@ impl Store {
                         )
                     })
                     .unwrap_or((None, None, None, None));
-                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs) VALUES(NULL,?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok(),quality,audio,media_json,duration_secs])?;
+                let tvdb = req
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.tvdb_id)
+                    .map(|x| x as i64);
+                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs,tvdb_id) VALUES(NULL,?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17,?18)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok(),quality,audio,media_json,duration_secs,tvdb])?;
             }
             tx.commit()?;
             Ok(true)
@@ -4250,12 +4271,16 @@ impl Store {
         let now = crate::api::now();
         let mut st = c.prepare(
             "SELECT cf.id, cf.nzb_id, cf.original_name, cf.original_path_json, cf.size, cf.kind, cf.tmdb_id,
-                cf.season, cf.episode, cf.quality, cf.audio, cf.media_info_json, cf.match_source, cf.normalized_name
+                cf.season, cf.episode, cf.quality, cf.audio, cf.media_info_json, cf.match_source, cf.normalized_name,
+                cf.tvdb_id
              FROM catalog_files cf
              LEFT JOIN tmdb_meta tm ON tm.kind = cf.kind AND tm.tmdb_id = cf.tmdb_id
              WHERE cf.normalized_name IS NULL
                AND cf.match_status NOT IN ('needs_review', 'skipped')
                AND COALESCE(cf.match_source, '') NOT IN ('unidentified_checked', 'skipped_non_video')
+               -- published by its TVDB id because TMDB has no such title:
+               -- asked again only from the panel («reidentify»)
+               AND NOT (cf.tmdb_id IS NULL AND cf.tvdb_id IS NOT NULL AND cf.match_source = 'tvdbid_tag')
                AND (cf.tmdb_id IS NULL OR tm.status IS NULL OR tm.status = 'ok'
                     OR (tm.status = 'error' AND COALESCE(tm.retry_at, 0) <= ?2))
              ORDER BY cf.id DESC LIMIT ?1",
@@ -4268,7 +4293,7 @@ impl Store {
         let c = self.conn.lock().unwrap();
         c.query_row(
             "SELECT id, nzb_id, original_name, original_path_json, size, kind, tmdb_id, season, episode,
-                quality, audio, media_info_json, match_source, normalized_name
+                quality, audio, media_info_json, match_source, normalized_name, tvdb_id
              FROM catalog_files WHERE id = ?1",
             [id],
             Self::pending_item_from_row,
@@ -4300,6 +4325,7 @@ impl Store {
                 .and_then(|j| serde_json::from_str(j).ok()),
             match_source: r.get(12)?,
             normalized_name: r.get(13)?,
+            tvdb_id: r.get(14)?,
         })
     }
 
@@ -4436,6 +4462,26 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Records the TVDB / IMDb ids found for a catalog entry (a `None`
+    /// keeps what is stored).
+    pub fn set_catalog_external_ids(
+        &self,
+        id: i64,
+        tvdb_id: Option<i64>,
+        imdb_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if tvdb_id.is_none() && imdb_id.is_none() {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE catalog_files SET tvdb_id = COALESCE(?2, tvdb_id), imdb_id = COALESCE(?3, imdb_id)
+             WHERE id = ?1",
+            params![id, tvdb_id, imdb_id],
+        )?;
         Ok(())
     }
 

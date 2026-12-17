@@ -256,88 +256,139 @@ async fn process_item(
     }
 
     // Step 1: determine (kind, tmdb_id, season, episode, match_source, match_status)
-    let (kind, tmdb_id, season, episode, match_source, match_status, event_type, extra_detail) =
-        if let (Some(k), Some(tid)) = (item.kind, item.tmdb_id) {
-            let src = item
-                .match_source
-                .clone()
-                .unwrap_or_else(|| MatchSource::Csv.as_str().to_string());
-            (
-                k,
-                tid,
-                item.season,
-                item.episode,
-                src,
+    let (
+        kind,
+        tmdb_id,
+        season,
+        episode,
+        match_source,
+        match_status,
+        event_type,
+        extra_detail,
+        (ext_tvdb, ext_imdb),
+    ) = if let (Some(k), Some(tid)) = (item.kind, item.tmdb_id) {
+        let src = item
+            .match_source
+            .clone()
+            .unwrap_or_else(|| MatchSource::Csv.as_str().to_string());
+        (
+            k,
+            tid,
+            item.season,
+            item.episode,
+            src,
+            MatchStatus::Confirmed.as_str().to_string(),
+            "normalized",
+            None,
+            (None, None),
+        )
+    } else {
+        match identify_unknown(client, key, &item, probe.as_ref()).await? {
+            Identification::Matched {
+                kind,
+                tmdb_id,
+                season,
+                episode,
+                source,
+                detail,
+                tvdb_id,
+                imdb_id,
+            } => (
+                kind,
+                tmdb_id,
+                season,
+                episode,
+                source.as_str().to_string(),
                 MatchStatus::Confirmed.as_str().to_string(),
-                "normalized",
-                None,
-            )
-        } else {
-            match identify_unknown(client, key, &item, probe.as_ref()).await? {
-                Identification::Matched {
-                    kind,
-                    tmdb_id,
-                    season,
-                    episode,
-                    source,
-                    detail,
-                } => (
-                    kind,
-                    tmdb_id,
-                    season,
-                    episode,
-                    source.as_str().to_string(),
-                    MatchStatus::Confirmed.as_str().to_string(),
-                    "identified",
-                    Some(detail),
-                ),
-                Identification::NeedsReview { source, detail } => {
-                    let id = item.id;
-                    let src = source.as_str().to_string();
-                    store
-                        .run(move |s| {
-                            s.apply_catalog_identification(
-                                id,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                &src,
-                                MatchStatus::NeedsReview.as_str(),
-                                &[],
-                                "needs_review",
-                                Some(&detail),
-                                now,
-                            )
-                        })
-                        .await?;
-                    return Ok(true);
-                }
-                Identification::Unidentified { detail } => {
-                    let id = item.id;
-                    store
-                        .run(move |s| {
-                            s.apply_catalog_identification(
-                                id,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                "unidentified_checked",
-                                MatchStatus::Unidentified.as_str(),
-                                &[],
-                                "unidentified",
-                                Some(&detail),
-                                now,
-                            )
-                        })
-                        .await?;
-                    return Ok(true);
-                }
+                "identified",
+                Some(detail),
+                (tvdb_id, imdb_id),
+            ),
+            Identification::TvdbOnly {
+                tvdb_id,
+                season,
+                episode,
+                detail,
+            } => {
+                // Published under its TVDB id with the uploader's folder
+                // name as title; an episode number is still required.
+                let id = item.id;
+                let (status, warnings) = if episode.is_some() {
+                    (MatchStatus::Confirmed, vec!["tmdb_missing".to_string()])
+                } else {
+                    (
+                        MatchStatus::NeedsReview,
+                        vec!["tmdb_missing".to_string(), "episode_unknown".to_string()],
+                    )
+                };
+                store
+                    .run(move |s| {
+                        s.set_catalog_external_ids(id, Some(tvdb_id), None)?;
+                        s.apply_catalog_identification(
+                            id,
+                            Some(Kind::Series),
+                            None,
+                            season,
+                            episode,
+                            None,
+                            MatchSource::TvdbTag.as_str(),
+                            status.as_str(),
+                            &warnings,
+                            "identified",
+                            Some(&detail),
+                            now,
+                        )
+                    })
+                    .await?;
+                return Ok(true);
             }
-        };
+            Identification::NeedsReview { source, detail } => {
+                let id = item.id;
+                let src = source.as_str().to_string();
+                store
+                    .run(move |s| {
+                        s.apply_catalog_identification(
+                            id,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &src,
+                            MatchStatus::NeedsReview.as_str(),
+                            &[],
+                            "needs_review",
+                            Some(&detail),
+                            now,
+                        )
+                    })
+                    .await?;
+                return Ok(true);
+            }
+            Identification::Unidentified { detail } => {
+                let id = item.id;
+                store
+                    .run(move |s| {
+                        s.apply_catalog_identification(
+                            id,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            "unidentified_checked",
+                            MatchStatus::Unidentified.as_str(),
+                            &[],
+                            "unidentified",
+                            Some(&detail),
+                            now,
+                        )
+                    })
+                    .await?;
+                return Ok(true);
+            }
+        }
+    };
 
     // Step 2: load TMDB metadata and run cross-checks + Palantir formatting
     let Some(meta) = ensure_tmdb_meta(store, client, key, kind, tmdb_id, season, episode).await?
@@ -460,6 +511,7 @@ async fn process_item(
     store
         .run(move |s| {
             s.fill_catalog_media(id, Some(&fallback_fmt), Some(&audio))?;
+            s.set_catalog_external_ids(id, ext_tvdb, ext_imdb.as_deref())?;
             s.apply_catalog_identification(
                 id,
                 Some(kind),
@@ -486,6 +538,17 @@ enum Identification {
         season: Option<i64>,
         episode: Option<i64>,
         source: MatchSource,
+        detail: String,
+        /// Other ids learnt on the way, kept with the entry.
+        tvdb_id: Option<i64>,
+        imdb_id: Option<String>,
+    },
+    /// TMDB has no series for this TVDB id: publish it by TVDB alone
+    /// rather than guess another title from the folder name.
+    TvdbOnly {
+        tvdb_id: i64,
+        season: Option<i64>,
+        episode: Option<i64>,
         detail: String,
     },
     NeedsReview {
@@ -536,6 +599,16 @@ async fn identify_unknown(
         (None, None)
     };
 
+    let tvdb_known = item.tvdb_id.filter(|v| *v > 0).or_else(|| {
+        let f = reborn_media::parse::detect_tvdb_id(&item.original_name);
+        let t = if f.is_empty() {
+            pctx.tvdb_id.clone()
+        } else {
+            f
+        };
+        t.parse::<i64>().ok().filter(|v| *v > 0)
+    });
+
     // 1. Explicit `[tmdbid=...]` / `{tmdb-...}` in filename or parent folders
     let tag_tmdb = {
         let f = reborn_media::parse::detect_tmdb_id(&item.original_name);
@@ -555,6 +628,8 @@ async fn identify_unknown(
             episode,
             source: MatchSource::TmdbTag,
             detail: format!("explicit tag tmdbid={tid}"),
+            tvdb_id: tvdb_known,
+            imdb_id: None,
         });
     }
 
@@ -588,10 +663,40 @@ async fn identify_unknown(
             },
             source: MatchSource::ImdbTag,
             detail: format!("imdb={tag_imdb} -> tmdbid={tid}"),
+            tvdb_id: tvdb_known,
+            imdb_id: Some(tag_imdb),
         });
     }
 
-    // 3. Build candidate query sources in cascade order:
+    // 3. TVDB id from the uploader or a `[tvdbid=…]` tag (series only): the
+    //    TMDB series linked to it, else the TVDB id alone. Never a guess by
+    //    name: «Superman (1941)» once became TMDB's 1988 «Superman».
+    if kind == Kind::Series
+        && let Some(tvdb) = tvdb_known
+    {
+        return Ok(
+            match client.find_by_tvdb(key, tvdb).await.map_err(map_tmdb_err)? {
+                Some(tid) => Identification::Matched {
+                    kind,
+                    tmdb_id: tid,
+                    season,
+                    episode,
+                    source: MatchSource::TvdbTag,
+                    detail: format!("tvdb={tvdb} -> tmdbid={tid}"),
+                    tvdb_id: Some(tvdb),
+                    imdb_id: None,
+                },
+                None => Identification::TvdbOnly {
+                    tvdb_id: tvdb,
+                    season,
+                    episode,
+                    detail: format!("tvdb={tvdb}: TMDB has no such series"),
+                },
+            },
+        );
+    }
+
+    // 4. Build candidate query sources in cascade order:
     //    filename (if not random) -> parent folders -> embedded MKV/MP4 container Title
     let mut queries: Vec<(MatchSource, String, i32)> = Vec::new();
     if !reborn_media::parse::looks_like_random_name(&item.original_name) {
@@ -649,7 +754,10 @@ async fn identify_unknown(
             // for series, even when only 1 candidate is returned) so weak matches
             // go to `needs_review` instead of publishing a wrong ID on Newznab.
             let threshold = if kind == Kind::Movie { 1.0 } else { 0.85 };
-            if !tied && top_score >= threshold {
+            // A year in the name that TMDB contradicts is another title
+            // (a remake, a reboot), not a typo: leave it for review.
+            let other_year = year_conflict(year, top.year);
+            if !tied && top_score >= threshold && !other_year {
                 // For movies without a year in the query, double-check runtime
                 // against TMDB details (±5 min) when duration is known!
                 if kind == Kind::Movie
@@ -682,6 +790,8 @@ async fn identify_unknown(
                         "query={variant:?} score={top_score:.2} -> {} ({})",
                         top.title, top.year
                     ),
+                    tvdb_id: None,
+                    imdb_id: None,
                 });
             }
             if top_score >= 0.65 && best_ambiguous.is_none() {
@@ -703,6 +813,12 @@ async fn identify_unknown(
             detail: format!("no TMDB match for {:?}", item.original_name),
         })
     }
+}
+
+/// True when the year in the name and TMDB's year are both known and more
+/// than two years apart.
+fn year_conflict(wanted: i32, found: i32) -> bool {
+    wanted > 0 && found > 0 && (wanted - found).abs() > 2
 }
 
 /// Latin American Spanish (`lat`) is never merged into `spa`: when the name

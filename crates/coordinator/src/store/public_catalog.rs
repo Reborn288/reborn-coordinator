@@ -1,5 +1,5 @@
 //! Read-only catalog lookups for the open Newznab API (`crate::newznab`):
-//! published NZBs by TMDB id (and season/episode) or by TMDB title.
+//! published NZBs by TMDB, TVDB or IMDb id (and season/episode) or by title.
 
 use super::{Store, StoreError};
 use crate::media::Kind;
@@ -10,9 +10,15 @@ use rusqlite::types::Value;
 pub struct PublicQuery {
     pub kind: Option<Kind>,
     pub tmdb_id: Option<i64>,
+    /// TVDB series id: entries stored with it, and every entry of the TMDB
+    /// title another entry links to it.
+    pub tvdb_id: Option<i64>,
+    /// IMDb id (`tt…`), matched the same way as `tvdb_id`.
+    pub imdb_id: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
-    /// Case-insensitive substring of the TMDB title.
+    /// Case-insensitive substring of the TMDB title (or, for an entry
+    /// without TMDB id, of its folder names).
     pub title: Option<String>,
     pub limit: i64,
     pub offset: i64,
@@ -23,7 +29,10 @@ pub struct PublicQuery {
 pub struct PublicItem {
     pub nzb_id: String,
     pub kind: Kind,
-    pub tmdb_id: i64,
+    /// `None` for a title TMDB does not have (published by `tvdb_id`).
+    pub tmdb_id: Option<i64>,
+    pub tvdb_id: Option<i64>,
+    pub imdb_id: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     /// Clean resolution label (`2160p`, `1080p`, `720p`, `SD`…) derived from
@@ -44,8 +53,9 @@ pub struct PublicItem {
     pub title: Option<String>,
     pub year: Option<i64>,
     pub episode_name: Option<String>,
-    /// Where `title`/`year` come from: `tmdb`, or `catalog` when TMDB does
-    /// not know the id (the catalog's own titles). `None` = no data yet.
+    /// Where `title`/`year` come from: `tmdb`, `catalog` when TMDB does
+    /// not know the id (the catalog's own titles), or `folder` for an entry
+    /// without TMDB id (the uploader's folder name). `None` = no data yet.
     pub meta_source: Option<String>,
     /// HDR formats, e.g. `DV HDR10+` (from the file's headers, else its name).
     pub hdr: Option<String>,
@@ -517,6 +527,16 @@ pub fn hdr_label_with_quality(
     hdr_label_from(info.as_ref(), quality, name)
 }
 
+/// Title and year of an entry without TMDB id from the uploader's top
+/// folder (`Superman (1941) [tvdbid=102621]` → `Superman`, 1941).
+fn folder_title(path_json: Option<&str>) -> Option<(String, Option<i64>)> {
+    let path: Vec<String> = serde_json::from_str(path_json?).ok()?;
+    let top = path.first()?;
+    let (t, y) = reborn_media::parse::detect_clean_title_and_year(top);
+    let t = t.trim();
+    (!t.is_empty()).then(|| (t.to_string(), y.parse().ok().filter(|y: &i64| *y > 0)))
+}
+
 fn like_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('%');
@@ -532,14 +552,15 @@ fn like_escape(s: &str) -> String {
 
 impl Store {
     /// Published NZBs matching `q`, newest first, and how many match in all.
-    /// Only usable NZBs (`complete`/`verified`) with TMDB metadata are listed.
+    /// Only usable NZBs (`complete`/`verified`) identified by TMDB or TVDB id
+    /// are listed. Several ids in one query match any of them.
     pub fn public_search(
         &self,
         q: &PublicQuery,
         now: i64,
     ) -> Result<(Vec<PublicItem>, i64), StoreError> {
         let mut filters = vec![
-            "c.tmdb_id IS NOT NULL",
+            "(c.tmdb_id IS NOT NULL OR c.tvdb_id IS NOT NULL)",
             "c.kind IS NOT NULL",
             "COALESCE(c.match_status, 'confirmed') = 'confirmed'",
         ];
@@ -548,9 +569,32 @@ impl Store {
             filters.push("c.kind = ?");
             args.push(Value::Text(k.as_str().into()));
         }
+        // any of the ids asked; an entry linking a TVDB/IMDb id to a TMDB
+        // title makes every entry of that title match it
+        let mut ids: Vec<&str> = vec![];
         if let Some(id) = q.tmdb_id {
-            filters.push("c.tmdb_id = ?");
+            ids.push("c.tmdb_id = ?");
             args.push(Value::Integer(id));
+        }
+        if let Some(id) = q.tvdb_id {
+            ids.push(
+                "c.tvdb_id = ? OR (c.kind, c.tmdb_id) IN (SELECT x.kind, x.tmdb_id FROM catalog_files x
+                     WHERE x.tvdb_id = ? AND x.tmdb_id IS NOT NULL)",
+            );
+            args.push(Value::Integer(id));
+            args.push(Value::Integer(id));
+        }
+        if let Some(id) = q.imdb_id.as_deref() {
+            ids.push(
+                "c.imdb_id = ? OR (c.kind, c.tmdb_id) IN (SELECT x.kind, x.tmdb_id FROM catalog_files x
+                     WHERE x.imdb_id = ? AND x.tmdb_id IS NOT NULL)",
+            );
+            args.push(Value::Text(id.into()));
+            args.push(Value::Text(id.into()));
+        }
+        let ids_filter = format!("({})", ids.join(" OR "));
+        if !ids.is_empty() {
+            filters.push(&ids_filter);
         }
         if let Some(s) = q.season {
             filters.push("c.season = ?");
@@ -561,7 +605,11 @@ impl Store {
             args.push(Value::Integer(e));
         }
         if let Some(t) = q.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            filters.push("COALESCE(m.title, cm.title) LIKE ? ESCAPE '\\'");
+            filters.push(
+                "(COALESCE(m.title, cm.title) LIKE ? ESCAPE '\\'
+                  OR (c.tmdb_id IS NULL AND c.original_path_json LIKE ? ESCAPE '\\'))",
+            );
+            args.push(Value::Text(like_escape(t)));
             args.push(Value::Text(like_escape(t)));
         }
         let c = self.conn.lock().unwrap();
@@ -609,7 +657,8 @@ impl Store {
                     SUM(c.size), MAX(c.published_at), COALESCE(m.title, cm.title),
                     COALESCE(m.year, CAST(substr(cm.release_date, 1, 4) AS INTEGER)), e.name,
                     MAX(c.media_info_json), MAX(c.original_name),
-                    CASE WHEN m.title IS NOT NULL THEN 'tmdb' WHEN cm.title IS NOT NULL THEN 'catalog' END
+                    CASE WHEN m.title IS NOT NULL THEN 'tmdb' WHEN cm.title IS NOT NULL THEN 'catalog' END,
+                    MAX(c.tvdb_id), MAX(c.imdb_id), MAX(c.original_path_json)
              FROM pg
              JOIN catalog_files c ON c.nzb_id = pg.nzb_id
              JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
@@ -626,6 +675,18 @@ impl Store {
                 let raw_quality: Option<String> = r.get(5)?;
                 let media_json: Option<String> = r.get(12)?;
                 let orig_name: Option<String> = r.get(13)?;
+                let tmdb_id: Option<i64> = r.get(2)?;
+                let mut title: Option<String> = r.get(9)?;
+                let mut year: Option<i64> = r.get(10)?;
+                let mut meta_source: Option<String> = r.get(14)?;
+                if tmdb_id.is_none() && title.is_none() {
+                    let path: Option<String> = r.get(17)?;
+                    if let Some((t, y)) = folder_title(path.as_deref()) {
+                        title = Some(t);
+                        year = y;
+                        meta_source = Some("folder".into());
+                    }
+                }
                 let media = media_attrs_with_quality(
                     media_json.as_deref(),
                     raw_quality.as_deref(),
@@ -637,7 +698,9 @@ impl Store {
                     PublicItem {
                         nzb_id: String::new(),
                         kind: Kind::Movie,
-                        tmdb_id: r.get(2)?,
+                        tmdb_id,
+                        tvdb_id: r.get(15)?,
+                        imdb_id: r.get(16)?,
                         season: r.get(3)?,
                         episode: r.get(4)?,
                         resolution: media.resolution,
@@ -646,10 +709,10 @@ impl Store {
                         audio: r.get(6)?,
                         size: r.get(7)?,
                         published_at: r.get(8)?,
-                        title: r.get(9)?,
-                        year: r.get(10)?,
+                        title,
+                        year,
                         episode_name: r.get(11)?,
-                        meta_source: r.get(14)?,
+                        meta_source,
                         hdr: media.hdr,
                         video: media.video,
                         audio_codecs: media.audio_codecs,
@@ -671,5 +734,23 @@ impl Store {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok((items, total))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_title;
+
+    #[test]
+    fn title_from_the_uploaders_top_folder() {
+        assert_eq!(
+            folder_title(Some(
+                r#"["Superman (1941) [tvdbid=102621]","Temporada 1 1080p"]"#
+            )),
+            Some(("Superman".to_string(), Some(1941)))
+        );
+        assert_eq!(folder_title(Some("[]")), None);
+        assert_eq!(folder_title(None), None);
+        assert_eq!(folder_title(Some("not json")), None);
     }
 }

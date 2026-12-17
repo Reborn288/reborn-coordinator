@@ -85,6 +85,21 @@ async fn start_mock_tmdb() -> String {
             "/search/tv",
             get(|Query(q): Query<SearchQ>| async move {
                 let text = q.query.unwrap_or_default().to_lowercase();
+                if text.contains("superman") {
+                    // only the 1988 cartoon: never the 1941 one
+                    return (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "results": [{
+                                "id": 10223,
+                                "name": "Superman",
+                                "original_name": "Superman",
+                                "first_air_date": "1988-09-17",
+                                "poster_path": "/s.jpg"
+                            }]
+                        })),
+                    );
+                }
                 if text.contains("breaking bad") {
                     (
                         StatusCode::OK,
@@ -117,6 +132,25 @@ async fn start_mock_tmdb() -> String {
                     "first_air_date": "2008-01-20",
                     "overview": "Profesor de química.",
                     "poster_path": "/bb.jpg"
+                }))
+            }),
+        )
+        .route(
+            "/find/81189",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "movie_results": [],
+                    "tv_results": [{ "id": 1396, "name": "Breaking Bad" }]
+                }))
+            }),
+        )
+        .route(
+            "/find/102621",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "movie_results": [],
+                    "tv_results": [],
+                    "tv_episode_results": [{ "id": 953050, "name": "Unrelated" }]
                 }))
             }),
         )
@@ -448,4 +482,183 @@ async fn local_upload_gets_languages_from_its_name() {
     assert_eq!(row.match_status, "confirmed");
     assert_eq!(row.audio.as_deref(), Some("spa"));
     assert_eq!(row.quality.as_deref(), Some("1080p"));
+}
+
+/// One episode published from a worker's «Subir» with this metadata.
+/// An upload: top folder, file name, TVDB id, season and episode.
+struct Upload<'a> {
+    folder: &'a str,
+    name: &'a str,
+    tvdb_id: Option<u64>,
+    season: u32,
+    episode: u32,
+}
+
+fn local_episode(store: &Store, worker_id: &str, nzb_dir: &Path, job: &str, u: Upload<'_>) {
+    let Upload {
+        folder,
+        name,
+        tvdb_id,
+        season,
+        episode,
+    } = u;
+    let req = reborn_protocol::LocalPublicationRequest {
+        title: format!("{folder} - {name}"),
+        metadata: Some(reborn_protocol::LocalMediaMetadata {
+            kind: reborn_protocol::LocalMediaKind::Tv,
+            tmdb_id: None,
+            tvdb_id,
+            season: Some(season),
+            episodes: vec![episode],
+            audio_languages: vec!["spa".into()],
+            quality: None,
+        }),
+        nzb_xml: nzb_xml(job, &format!("{job}.mkv")),
+        manifest: reborn_protocol::LocalPublicationManifest {
+            format: "reborn-manifest/1".into(),
+            job_id: job.into(),
+            created_at: T0,
+            files: vec![reborn_protocol::LocalPublicationFile {
+                publish_name: format!("{job}.mkv"),
+                original_name: name.into(),
+                path: vec![folder.into(), format!("Temporada {season}")],
+                size: 10,
+                sha256: "b".repeat(64),
+                sample_hash: None,
+                media_info: None,
+            }],
+        },
+        confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
+    };
+    store
+        .publish_local(worker_id, &req, nzb_dir, T0)
+        .expect("publish");
+}
+
+#[tokio::test]
+async fn tvdb_ids_are_kept_and_never_replaced_by_a_guess() {
+    let base = start_mock_tmdb().await;
+    let client = TmdbClient::new(TmdbEndpoint {
+        api_base: base,
+        language: "es-ES".into(),
+        policy: NetPolicy::LOCAL_TESTING,
+        min_interval: Duration::ZERO,
+        retry_delays: vec![Duration::ZERO],
+        idle: Duration::from_secs(1),
+    })
+    .expect("client");
+    let dir = tempfile::tempdir().expect("tmp");
+    let nzbs = dir.path().join("nzbs");
+    let store = Store::open(&dir.path().join("coord.db"), QueueSettings::default()).expect("open");
+    store
+        .set_setting(KEY_API_KEY, Some("0123456789abcdef0123456789abcdef"))
+        .expect("set key");
+    let tok = store.create_enrollment_token("t", 3600, T0).expect("tok");
+    let (worker_id, _) = store
+        .register_worker(&tok, "worker-1", "linux", "0.1.22", T0)
+        .expect("worker");
+    // TMDB has no series for TVDB 102621; a name search would say «Superman» (1988)
+    local_episode(
+        &store,
+        &worker_id,
+        &nzbs,
+        "sup",
+        Upload {
+            folder: "Superman (1941) [tvdbid=102621]",
+            name: "01x02 - Los monstruos mecánicos.mkv",
+            tvdb_id: Some(102621),
+            season: 1,
+            episode: 2,
+        },
+    );
+    // TMDB links TVDB 81189 to Breaking Bad
+    local_episode(
+        &store,
+        &worker_id,
+        &nzbs,
+        "bb",
+        Upload {
+            folder: "Breaking Bad (2008) [tvdbid=81189]",
+            name: "02x05 - Rotura.mkv",
+            tvdb_id: Some(81189),
+            season: 2,
+            episode: 5,
+        },
+    );
+    // no ids at all, and TMDB's only «Superman» is from another year
+    local_episode(
+        &store,
+        &worker_id,
+        &nzbs,
+        "old",
+        Upload {
+            folder: "Superman (1941)",
+            name: "01x03 - El tren.mkv",
+            tvdb_id: None,
+            season: 1,
+            episode: 3,
+        },
+    );
+
+    identify_and_normalize_pending(&store, &client, 10)
+        .await
+        .expect("identify");
+    let rows = store.catalog(None, None, 10).expect("catalog");
+    let by = |orig: &str| {
+        rows.iter()
+            .find(|r| r.original_name.starts_with(orig))
+            .unwrap()
+    };
+
+    let sup = by("01x02");
+    assert_eq!(sup.tmdb_id, None, "never TMDB's 1988 Superman");
+    assert_eq!(sup.match_source.as_deref(), Some("tvdbid_tag"));
+    assert_eq!(sup.match_status, "confirmed");
+    assert!(sup.warnings.contains(&"tmdb_missing".to_string()));
+
+    let bb = by("02x05");
+    assert_eq!(bb.tmdb_id, Some(1396));
+    assert_eq!(bb.match_source.as_deref(), Some("tvdbid_tag"));
+    assert_eq!(bb.match_status, "confirmed");
+
+    let old = by("01x03");
+    assert_eq!(old.tmdb_id, None);
+    assert_eq!(old.match_status, "needs_review", "1941 is not 1988");
+
+    // published and findable by TVDB id, with the folder's title
+    let q = |tvdb: i64| reborn_coordinator::store::PublicQuery {
+        kind: Some(reborn_coordinator::media::Kind::Series),
+        tvdb_id: Some(tvdb),
+        limit: 10,
+        ..Default::default()
+    };
+    let (items, total) = store.public_search(&q(102621), T0).expect("search");
+    assert_eq!(total, 1);
+    assert_eq!(items[0].title.as_deref(), Some("Superman"));
+    assert_eq!(items[0].year, Some(1941));
+    assert_eq!(items[0].meta_source.as_deref(), Some("folder"));
+    assert_eq!((items[0].season, items[0].episode), (Some(1), Some(2)));
+    let (_, total) = store.public_search(&q(81189), T0).expect("search");
+    assert_eq!(total, 1);
+    // and by text
+    let (items, _) = store
+        .public_search(
+            &reborn_coordinator::store::PublicQuery {
+                title: Some("superman".into()),
+                limit: 10,
+                ..Default::default()
+            },
+            T0,
+        )
+        .expect("search");
+    assert_eq!(items.len(), 1);
+
+    // not asked to TMDB again on every pass
+    assert!(
+        store
+            .catalog_needing_normalization(10)
+            .expect("pending")
+            .iter()
+            .all(|i| i.original_name != sup.original_name)
+    );
 }

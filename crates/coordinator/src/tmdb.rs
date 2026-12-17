@@ -440,6 +440,22 @@ impl TmdbClient {
         }
         Ok(None)
     }
+
+    /// TMDB series linked to a TVDB series id, if TMDB knows it.
+    pub async fn find_by_tvdb(&self, key: &Secret, tvdb_id: i64) -> Result<Option<i64>, TmdbError> {
+        let v = self
+            .get_query(
+                key,
+                &format!("/find/{tvdb_id}"),
+                &[("external_source", "tvdb_id")],
+            )
+            .await?;
+        // `tv_episode_results` may hold an unrelated episode with that number
+        Ok(v["tv_results"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|m| m["id"].as_i64()))
+    }
 }
 
 /// Candidate returned by [`TmdbClient::search`].
