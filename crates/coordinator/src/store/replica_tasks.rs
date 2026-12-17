@@ -1123,7 +1123,8 @@ impl Store {
         let unavailable_replaced = c.query_row(
             "SELECT COUNT(*) FROM replica_checks r
              JOIN nzbs n ON n.id = r.nzb_id
-             JOIN jobs j ON j.id = n.job_id
+             JOIN job_nzbs o ON o.nzb_id = n.id
+             JOIN jobs j ON j.id = o.job_id
              JOIN nzbs m ON m.id = j.nzb_id
              WHERE r.status = 'unavailable' AND m.id != n.id
                AND j.state IN ('completed', 'reused') AND m.state IN ('complete', 'verified')",

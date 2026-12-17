@@ -235,7 +235,7 @@ pub(super) fn mark_unavailable_and_requeue_tx(
 ) -> Result<bool, StoreError> {
     let row: Option<(String, Option<String>)> = tx
         .query_row(
-            "SELECT state, job_id FROM nzbs WHERE id = ?1",
+            "SELECT n.state, (SELECT o.job_id FROM job_nzbs o JOIN jobs j ON j.id = o.job_id WHERE o.nzb_id = n.id) FROM nzbs n WHERE n.id = ?1",
             [nzb_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

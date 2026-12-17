@@ -82,17 +82,19 @@ antes de decidir.
 
 ## Copias de seguridad
 
-Datos en el volumen `coordinator-data` (`/data`): `coordinator.db` (SQLite WAL)
-y `nzb/`.
+Datos en el volumen `coordinator-data` (`/data`): `queue.db`, `catalog.db` e
+`history.db` (SQLite WAL, ver «Base de datos en tres ficheros») y `nzb/`. Lo
+que no se puede rehacer está en `catalog.db` (y `nzb/`); `queue.db` guarda la
+cola y los workers; `history.db` es prescindible.
 
 ```sh
 # copia consistente en caliente (la imagen no tiene shell: se usa un contenedor auxiliar)
 docker run --rm -v reborn_coordinator-data:/data -v "$PWD":/backup alpine \
-  sh -c 'apk add --no-cache sqlite >/dev/null && sqlite3 /data/coordinator.db ".backup /backup/coordinator.db" && tar czf /backup/nzb.tgz -C /data nzb'
+  sh -c 'apk add --no-cache sqlite >/dev/null && for f in queue catalog history; do sqlite3 /data/$f.db "VACUUM INTO '"'"'/backup/$f.db'"'"'"; done && tar czf /backup/nzb.tgz -C /data nzb'
 ```
 
-Restauración: detén el servicio, copia `coordinator.db` y extrae `nzb.tgz` en
-el volumen, arranca de nuevo.
+Restauración: detén el servicio, copia `queue.db`, `catalog.db` e `history.db`
+y extrae `nzb.tgz` en el volumen, arranca de nuevo.
 
 ## Actualización
 
@@ -120,6 +122,55 @@ El coordinador de producción (VPS `reborn-vps`) corre así: binario en
 
 Vuelta atrás: para el servicio, restaura `reborn-coordinator.prev` y la copia
 de la base de datos (una migración nueva no se deshace con el binario viejo).
+
+## Base de datos en tres ficheros
+
+Desde la release que sigue a la 0.1.51 el coordinador guarda sus datos en tres
+ficheros SQLite en `REBORN_COORD_DATA`:
+
+| Fichero | Contenido |
+|---|---|
+| `queue.db` | jobs, asignaciones, workers, tokens, ajustes, claves de API, réplicas, qué job produjo cada NZB (`job_nzbs`) y recibos de las subidas manuales |
+| `catalog.db` | NZB, ficheros del catálogo, metadatos TMDB, géneros e historial del catálogo; no guarda ids de la cola, así que una subida manual y una de «Colaborar» quedan iguales |
+| `history.db` | eventos, informes de enlace caído y de réplicas, muestras de velocidad, descargas y uso de claves; se poda solo |
+
+**Primer arranque.** Si solo existe `coordinator.db`, el coordinador lo separa
+antes de escuchar: copia sus tablas a ficheros temporales y los renombra al
+terminar. No cambia los datos de `coordinator.db`; solo pone su
+`user_version` a 1000, para que un coordinador anterior se niegue a arrancar
+con ese fichero desfasado. Los comandos (`reset-unavailable`, `import-meta`,
+`external-nzb`) no separan nunca: hay que arrancar el servidor antes.
+
+**Instalación en la VPS.** El auto-update instalaría la release él solo, así
+que se instala a mano en cuanto se publica (un binario igual o anterior no se
+vuelve a instalar) con `deploy/vps/install-split-release.sh`:
+
+```sh
+sudo sh install-split-release.sh /ruta/reborn-coordinator.new <sha256>
+```
+
+Comprueba el SHA, para el servicio, instala, arranca y espera a que responda.
+Si no responde en 8 minutos (los workers aguantan 15 sin coordinador), vuelve
+solo al binario anterior. No hace falta copiar `coordinator.db` antes: la
+separación no lo modifica, así que es la copia de seguridad.
+
+Antes, hay que instalar los scripts que leen la base fuera del coordinador.
+Funcionan con las dos disposiciones:
+
+- `deploy/vps/reborn-content-export` → `/usr/local/sbin/reborn-content-export`
+  (copia nocturna del homeserver);
+- `deploy/export-workers.sh` de `reborn-requests` (lee los workers de
+  `queue.db`).
+
+**Volver atrás más tarde** pierde lo que pasó desde la separación (`coordinator.db`
+se quedó como estaba en ese momento). Si aun así hace falta: para el servicio,
+reinstala `reborn-coordinator.prev`, aparta `queue.db`, `catalog.db` e
+`history.db` (con sus `-wal`/`-shm`) y ejecuta
+`sqlite3 coordinator.db "PRAGMA user_version = 28"`.
+
+**Escrituras entre ficheros.** Una transacción que toca dos ficheros es atómica
+en cada uno pero no entre ellos. Al arrancar, el coordinador repara lo que un
+corte pudo dejar a medias en los últimos dos días (`reconcile` en el log).
 
 ## Recuperación tras reinicios
 

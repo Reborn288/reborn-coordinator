@@ -78,7 +78,7 @@ impl Store {
                   page AS (SELECT title_key FROM f GROUP BY title_key
                            ORDER BY MAX(published_at) DESC, title_key
                            LIMIT :limit OFFSET :offset)
-             SELECT {CATALOG_COLUMNS} FROM f
+             SELECT {CATALOG_COLUMNS} FROM f cf
              WHERE title_key IN (SELECT title_key FROM page)
              ORDER BY published_at DESC, id DESC"
         ))?;

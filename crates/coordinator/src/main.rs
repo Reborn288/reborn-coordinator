@@ -91,12 +91,23 @@ fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var("REBORN_COORD_DATA").unwrap_or_else(|_| "./data".into()))
 }
 
+/// The store of a running (or stopped) coordinator, for the commands. Only
+/// the server splits an old single-file database: a command run before it
+/// would split it while the old server still writes there.
 fn open_store() -> Result<store::Store, String> {
-    let path = data_dir().join("coordinator.db");
-    if !path.is_file() {
-        return Err("coordinator database not found".into());
+    let data = data_dir();
+    if !data.join("queue.db").is_file() {
+        return Err(if data.join("coordinator.db").is_file() {
+            "the database is not split yet: start the coordinator once first".into()
+        } else {
+            "coordinator database not found".into()
+        });
     }
-    store::Store::open(&path, store::QueueSettings::default()).map_err(|e| e.to_string())
+    store::Store::open(
+        &data.join("coordinator.db"),
+        store::QueueSettings::default(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn print_json(v: &impl serde::Serialize) -> Result<(), String> {
@@ -131,12 +142,7 @@ fn reset_unavailable_command(kind: &str, apply: bool) -> Result<(), String> {
 }
 
 fn external_nzb_command(guid: Option<&str>, as_worker_links: bool) -> Result<(), String> {
-    let path = data_dir().join("coordinator.db");
-    if !path.is_file() {
-        return Err("coordinator database not found".into());
-    }
-    let store =
-        store::Store::open(&path, store::QueueSettings::default()).map_err(|e| e.to_string())?;
+    let store = open_store()?;
     let output = if let Some(guid) = guid {
         serde_json::to_value(store.external_nzb_job(guid).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?

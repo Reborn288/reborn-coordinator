@@ -20,8 +20,9 @@
 //!
 //! The schema of the three files is derived from [`super::MIGRATIONS`], the
 //! history of the single-file database every coordinator up to 0.1.51 used
-//! (`coordinator.db`). That file is split once, by copying, and never
-//! written: going back to an older coordinator only needs the old binary.
+//! (`coordinator.db`). That file is split once, by copying; its data is not
+//! written, only its `user_version` is set to [`LEGACY_SPLIT_MARK`] so an
+//! older coordinator refuses the out-of-date file.
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -169,8 +170,45 @@ fn ddl() -> &'static Ddl {
     DDL.get_or_init(|| build_ddl().expect("the coordinator's own schema"))
 }
 
+/// How the single-file triggers tell a job's own catalog files apart,
+/// and how the split ones do (`catalog_files` no longer names a job).
+const OWN_FILES_OLD: &str = "c.job_id IS NOT jobs.id";
+pub(crate) const OWN_FILES: &str = "c.nzb_id IS NOT jobs.nzb_id";
+
+/// What the split changes in the single-file schema: the catalog names no
+/// job (manual and «Colaborar» uploads look the same there), and which job
+/// produced an NZB is kept by the queue in `job_nzbs`.
+fn reshape(conn: &Connection) -> Result<(), StoreError> {
+    let triggers: Vec<(String, String)> = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (name, _) in &triggers {
+        conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+    }
+    conn.execute_batch(
+        "DROP INDEX catalog_job;
+         ALTER TABLE catalog_files DROP COLUMN job_id;
+         ALTER TABLE nzbs DROP COLUMN job_id;
+         CREATE TABLE job_nzbs (
+             nzb_id TEXT PRIMARY KEY,
+             job_id TEXT NOT NULL
+         ) WITHOUT ROWID;
+         CREATE INDEX job_nzbs_job ON job_nzbs(job_id);",
+    )?;
+    for (name, sql) in triggers {
+        let sql = sql
+            .replace(OWN_FILES_OLD, OWN_FILES)
+            .replace("AFTER UPDATE OF job_id, kind,", "AFTER UPDATE OF kind,");
+        assert!(!sql.contains("job_id"), "trigger {name} still names job_id");
+        conn.execute_batch(&sql)?;
+    }
+    Ok(())
+}
+
 fn build_ddl() -> Result<Ddl, StoreError> {
     let reference = reference()?;
+    reshape(&reference)?;
     let rows: Vec<(String, String, String, String)> = reference
         .prepare(
             "SELECT type, name, tbl_name, sql FROM sqlite_master
@@ -321,6 +359,15 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), StoreError> {
                 }
             }
         }
+        if fresh.contains(&"main") {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            tx.execute(
+                "INSERT OR REPLACE INTO main.settings (key, value) VALUES (?1, ?2)",
+                rusqlite::params![SPLIT_AT_KEY, now.to_string()],
+            )?;
+        }
         for schema in &fresh {
             tx.execute_batch(&format!("PRAGMA {schema}.user_version = {LAYOUT_VERSION}"))?;
         }
@@ -353,6 +400,12 @@ fn upgrade(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// SQL of the TEMP triggers (for tests).
+#[cfg(test)]
+pub(crate) fn trigger_sql() -> &'static [String] {
+    &ddl().triggers
+}
+
 /// The TEMP triggers that keep `jobs.repeated` and `jobs.dispatch_date` in
 /// step with the catalog. Writer connections only.
 pub(crate) fn create_triggers(conn: &Connection) -> Result<(), StoreError> {
@@ -381,6 +434,10 @@ pub struct SplitReport {
     pub tables: Vec<(String, i64)>,
     pub millis: u128,
 }
+
+/// `settings` key holding when the split files were created (from the old
+/// database or new): [`super::Store::reconcile`] never looks before it.
+pub const SPLIT_AT_KEY: &str = "layout_split_at";
 
 /// Rows of `events` older than this are not carried over (the retention
 /// would delete them anyway).
@@ -421,19 +478,23 @@ pub fn split_legacy(layout: &Layout, now: i64) -> Result<SplitReport, StoreError
         for (name, schema, sql) in &ddl.tables {
             tx.execute_batch(sql)?;
             let cols = columns(&tx, schema, name)?.join(", ");
-            let filter = if name == "events" {
-                format!(" WHERE at >= {}", now - EVENTS_KEPT_SECS)
-            } else {
-                String::new()
-            };
-            let n = tx.execute(
-                &format!(
-                    "INSERT INTO {schema}.{name} ({cols}) SELECT {cols} FROM src.{name}{filter}"
+            let copy = match name.as_str() {
+                "job_nzbs" => "INSERT INTO main.job_nzbs (nzb_id, job_id)
+                     SELECT id, job_id FROM src.nzbs WHERE job_id IS NOT NULL"
+                    .to_string(),
+                "events" => format!(
+                    "INSERT INTO hist.events ({cols}) SELECT {cols} FROM src.events WHERE at >= {}",
+                    now - EVENTS_KEPT_SECS
                 ),
-                [],
-            )?;
+                _ => format!("INSERT INTO {schema}.{name} ({cols}) SELECT {cols} FROM src.{name}"),
+            };
+            let n = tx.execute(&copy, [])?;
             report.tables.push((name.clone(), n as i64));
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO main.settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![SPLIT_AT_KEY, now.to_string()],
+        )?;
         // Indexes after the data: one sorted build each instead of
         // millions of random inserts.
         for (_, sql) in &ddl.indexes {
@@ -472,9 +533,22 @@ pub fn split_legacy(layout: &Layout, now: i64) -> Result<SplitReport, StoreError
     ] {
         std::fs::rename(from, to).map_err(|e| StoreError::Invalid(format!("split: {e}")))?;
     }
+    // From here on coordinator.db is out of date. Mark it so a coordinator
+    // up to 0.1.51 refuses it ("database too far ahead") instead of running
+    // on it and silently dropping what happened since the split; going back
+    // on purpose means `PRAGMA user_version = 28` on it (see
+    // docs/deployment.md). Only the header changes: its data is not touched.
+    {
+        let c = Connection::open(&layout.legacy)?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        c.execute_batch(&format!("PRAGMA user_version = {LEGACY_SPLIT_MARK}"))?;
+    }
     report.millis = started.elapsed().as_millis();
     Ok(report)
 }
+
+/// `user_version` given to `coordinator.db` once it is split.
+pub const LEGACY_SPLIT_MARK: i64 = 1000;
 
 /// Applies the single-file migrations the old file still lacks.
 fn bring_legacy_up_to_date(legacy: &Path) -> Result<(), StoreError> {
@@ -486,6 +560,13 @@ fn bring_legacy_up_to_date(legacy: &Path) -> Result<(), StoreError> {
     };
     if version == latest {
         return Ok(());
+    }
+    if version == LEGACY_SPLIT_MARK {
+        return Err(StoreError::Invalid(
+            "coordinator.db was already split and is out of date, but queue.db, catalog.db \
+             or history.db are missing: restore them instead of splitting it again"
+                .into(),
+        ));
     }
     if version > latest {
         return Err(StoreError::Invalid(format!(
@@ -570,9 +651,9 @@ pub const RECONCILE_WINDOW_SECS: i64 = 2 * 24 * 60 * 60;
 /// What [`super::Store::reconcile`] repaired.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Reconciled {
-    /// NZBs written to the catalog whose job never recorded the completion:
-    /// removed, so the worker's retry publishes them again. The caller
-    /// deletes their files.
+    /// NZBs written to the catalog that no job or manual upload recorded:
+    /// removed, so the worker's or the app's retry publishes them again. The
+    /// caller deletes their files.
     pub orphan_nzbs: Vec<String>,
     /// Jobs recorded as completed whose NZB never reached the catalog: back
     /// to `failed`, to be retried.
@@ -592,37 +673,43 @@ impl super::Store {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut out = Reconciled::default();
-        // Catalog half without its queue half: the NZB of a job that still
-        // has the assignment that produced it open (assigned before the NZB
-        // was written). Newest first by rowid, stopping at the window.
-        let recent: Vec<(String, String, i64)> = {
+        // Catalog half without its queue half: an NZB we generated that no
+        // job produced (`job_nzbs`, kept even when the job is deleted) and no
+        // manual upload has a receipt for. Newest first by rowid, stopping
+        // at the window, and never before the split (older NZBs may have
+        // lost their job in the single-file database).
+        let split_at: i64 = tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?1",
+                [SPLIT_AT_KEY],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(i64::MAX);
+        let since_nzb = since.max(split_at);
+        let recent: Vec<String> = {
             let mut st = tx.prepare(
-                "SELECT id, job_id, created_at FROM nzbs WHERE job_id IS NOT NULL ORDER BY rowid DESC",
+                "SELECT id, created_at, provenance = 'local_generated'
+                    AND NOT EXISTS (SELECT 1 FROM job_nzbs o WHERE o.nzb_id = nzbs.id)
+                    AND NOT EXISTS (SELECT 1 FROM local_publications p WHERE p.nzb_id = nzbs.id)
+                 FROM nzbs ORDER BY rowid DESC",
             )?;
             let mut rows = st.query([])?;
             let mut v = vec![];
             while let Some(r) = rows.next()? {
-                let created: i64 = r.get(2)?;
-                if created < since {
+                if r.get::<_, i64>(1)? < since_nzb {
                     break;
                 }
-                v.push((r.get(0)?, r.get(1)?, created));
+                if r.get(2)? {
+                    v.push(r.get(0)?);
+                }
             }
             v
         };
-        for (nzb, job, created) in recent {
-            let orphan: bool = tx.query_row(
-                "SELECT NOT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND nzb_id IS ?2)
-                    AND EXISTS (SELECT 1 FROM assignments WHERE job_id = ?1 AND state = 'active'
-                                AND assigned_at <= ?3)",
-                rusqlite::params![job, nzb, created],
-                |r| r.get(0),
-            )?;
-            if orphan {
-                tx.execute("DELETE FROM catalog_files WHERE nzb_id = ?1", [&nzb])?;
-                tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb])?;
-                out.orphan_nzbs.push(nzb);
-            }
+        for nzb in recent {
+            tx.execute("DELETE FROM catalog_files WHERE nzb_id = ?1", [&nzb])?;
+            tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb])?;
+            out.orphan_nzbs.push(nzb);
         }
         // Queue half without its catalog half: completed jobs whose NZB is
         // missing (as when a catalog entry is deleted).

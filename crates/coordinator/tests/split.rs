@@ -101,8 +101,32 @@ fn the_legacy_file_is_split_by_copy_and_left_untouched() {
         std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    let rows_before = count(
+        &Connection::open(&legacy).unwrap(),
+        "SELECT (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM catalog_files)",
+    );
     let s = Store::open(&legacy, settings()).unwrap();
-    assert_eq!(digest(&legacy), before, "coordinator.db is only read");
+    // its data is left as it was; only the header says it was split, so a
+    // coordinator up to 0.1.51 refuses it instead of running on stale data
+    assert_ne!(digest(&legacy), before);
+    {
+        let mut old = Connection::open(&legacy).unwrap();
+        assert_eq!(count(&old, "PRAGMA user_version"), split::LEGACY_SPLIT_MARK);
+        assert_eq!(
+            count(
+                &old,
+                "SELECT (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM catalog_files)"
+            ),
+            rows_before
+        );
+        assert!(
+            Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect())
+                .to_latest(&mut old)
+                .is_err(),
+            "the previous coordinator refuses the split file"
+        );
+    }
+    let marked = digest(&legacy);
     for f in ["queue.db", "catalog.db", "history.db"] {
         assert!(dir.path().join(f).is_file(), "{f}");
         #[cfg(unix)]
@@ -173,7 +197,16 @@ fn the_legacy_file_is_split_by_copy_and_left_untouched() {
     drop(s);
     let again = Store::open(&legacy, settings()).unwrap();
     assert_eq!(again.job("j2").unwrap().state, "completed");
-    assert_eq!(digest(&legacy), before);
+    assert_eq!(digest(&legacy), marked, "not written again");
+    drop(again);
+
+    // without the split files, the marked file is not split a second time
+    for f in ["queue.db", "catalog.db", "history.db"] {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(format!("{f}{suffix}")));
+        }
+    }
+    assert!(Store::open(&legacy, settings()).is_err());
 }
 
 #[test]
@@ -339,7 +372,8 @@ fn reconcile_repairs_half_written_publishes_only() {
     let (a0, nzb0) = &done[0];
     side.execute_batch(&format!(
         "UPDATE jobs SET state = 'running', nzb_id = NULL, completed_at = NULL WHERE id = '{job}';
-         UPDATE assignments SET state = 'active', completed_nzb_id = NULL, ended_at = NULL WHERE id = '{asg}';",
+         UPDATE assignments SET state = 'active', completed_nzb_id = NULL, ended_at = NULL WHERE id = '{asg}';
+         DELETE FROM job_nzbs WHERE nzb_id = '{nzb0}';",
         job = a0.job_id,
         asg = a0.assignment_id
     ))
@@ -380,6 +414,61 @@ fn reconcile_repairs_half_written_publishes_only() {
     assert_eq!(s.job(&a0.job_id).unwrap().state, "completed");
     // and a second pass finds nothing
     assert_eq!(s.reconcile(t + 40).unwrap(), split::Reconciled::default());
+    // a deleted job leaves its NZB in the catalog, untouched by reconcile
+    side.execute(
+        "UPDATE jobs SET state = 'cancelled' WHERE id = ?1",
+        [&a2.job_id],
+    )
+    .unwrap();
+    s.delete_job(&a2.job_id, t + 50).unwrap();
+    assert_eq!(s.reconcile(t + 60).unwrap(), split::Reconciled::default());
+    assert_eq!(
+        count(
+            &side,
+            &format!("SELECT COUNT(*) FROM nzbs WHERE id = '{nzb2}'")
+        ),
+        1
+    );
+}
+
+/// The catalog names no job: a «Colaborar» upload and a manual one leave
+/// rows of the same shape, and which job produced an NZB is the queue's.
+#[test]
+fn the_catalog_holds_no_queue_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("coordinator.db");
+    let s = Store::open(&db, settings()).unwrap();
+    let t = now();
+    s.import_links("https://h.example/a", 0, t).unwrap();
+    let e = s.create_enrollment_token("t", 3600, t).unwrap();
+    let (w, _) = s.register_worker(&e, "w", "test", "0.1", t).unwrap();
+    let a = s.claim(&w, t).unwrap().unwrap().assignment;
+    let nzb = s
+        .complete(&w, &complete_req(&a), dir.path(), t + 1)
+        .unwrap();
+    let cat = Connection::open(dir.path().join("catalog.db")).unwrap();
+    for table in ["nzbs", "catalog_files"] {
+        let cols: Vec<String> = cat
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!cols.iter().any(|c| c == "job_id"), "{table}: {cols:?}");
+    }
+    let side = split::connect(&db).unwrap();
+    let producer: String = side
+        .query_row(
+            "SELECT job_id FROM job_nzbs WHERE nzb_id = ?1",
+            [&nzb],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(producer, a.job_id);
+    // the panel still sees the job of each catalog row
+    let rows = s.catalog(None, None, 10).unwrap();
+    assert_eq!(rows[0].job_id.as_deref(), Some(a.job_id.as_str()));
 }
 
 #[test]

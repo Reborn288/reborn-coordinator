@@ -156,8 +156,8 @@ impl Store {
             )?;
             if let Some(nzb_id) = stored {
                 tx.execute(
-                    "INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,provenance,confidence,published_at,kind,tmdb_id,season,episode,quality,audio)
-                     SELECT NULL,?1,c.original_name,c.publish_name,c.size,'indexer','unverified',?3,m.kind,m.tmdb_id,m.season,m.episode,m.quality,m.audio
+                    "INSERT INTO catalog_files(nzb_id,original_name,publish_name,size,provenance,confidence,published_at,kind,tmdb_id,season,episode,quality,audio)
+                     SELECT ?1,c.original_name,c.publish_name,c.size,'indexer','unverified',?3,m.kind,m.tmdb_id,m.season,m.episode,m.quality,m.audio
                      FROM catalog_files c CROSS JOIN external_nzb_media m
                      WHERE c.nzb_id=?1 AND m.guid=?2 AND NOT EXISTS (
                        SELECT 1 FROM catalog_files x WHERE x.nzb_id=c.nzb_id AND x.original_name=c.original_name
@@ -382,7 +382,7 @@ impl Store {
             let name = published_file_name(&f.subject);
             let size = f.segments.iter().map(|s| s.bytes).sum::<u64>() as i64;
             for m in &metas {
-                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,provenance,confidence,published_at,kind,tmdb_id,season,episode,quality,audio) VALUES(NULL,?1,?2,?2,?3,'indexer','unverified',?4,?5,?6,?7,?8,?9,?10)",params![id,name,size,now,m.0,m.1,m.2,m.3,m.4,m.5])?;
+                tx.execute("INSERT INTO catalog_files(nzb_id,original_name,publish_name,size,provenance,confidence,published_at,kind,tmdb_id,season,episode,quality,audio) VALUES(?1,?2,?2,?3,'indexer','unverified',?4,?5,?6,?7,?8,?9,?10)",params![id,name,size,now,m.0,m.1,m.2,m.3,m.4,m.5])?;
             }
         }
         tx.execute("UPDATE external_nzb_jobs SET nzb_id=?2,state='stored',attempts=0,last_error=NULL,retry_at=NULL,updated_at=?3 WHERE guid=?1",params![g,id,now])?;

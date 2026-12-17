@@ -1060,7 +1060,7 @@ pub struct BulkReport {
 /// same kind and TMDB id, and for series the same season and episode (quality
 /// and audio do not matter). Repeated jobs are uploaded too, after the new ones.
 const REPEATED: &str = "(jobs.kind IS NOT NULL AND (
-    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.nzb_id IS NOT jobs.nzb_id
         AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
     OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
         AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))";
@@ -1468,7 +1468,7 @@ fn sanitize_media_info(m: &reborn_protocol::FileMediaInfo) -> reborn_protocol::F
     }
 }
 
-pub(crate) const CATALOG_COLUMNS: &str = "id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
+pub(crate) const CATALOG_COLUMNS: &str = "id, (SELECT o.job_id FROM job_nzbs o JOIN jobs j ON j.id = o.job_id WHERE o.nzb_id = cf.nzb_id) AS job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
                 kind, tmdb_id, season, episode, quality, audio,
                 normalized_name, media_info_json, duration_secs, match_source, match_status, warnings_json";
 
@@ -2030,7 +2030,7 @@ impl Store {
             let mut st = c.prepare(
                 // jobs completed before titles existed (D31): their largest file
                 "SELECT COALESCE(j.title, (SELECT c.original_name FROM catalog_files c
-                        WHERE c.job_id = j.id ORDER BY c.size DESC LIMIT 1)),
+                        WHERE c.nzb_id = j.nzb_id ORDER BY c.size DESC LIMIT 1)),
                     w.nick, j.completed_at
                  FROM jobs j LEFT JOIN workers w ON w.id = j.worker_id
                  WHERE j.state = 'completed' AND j.completed_at IS NOT NULL
@@ -2270,13 +2270,13 @@ impl Store {
         tx.execute(
             "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7,
                 normalized_name = NULL, match_source = 'manual', match_status = 'confirmed'
-             WHERE job_id = ?1",
+             WHERE nzb_id IN (SELECT nzb_id FROM job_nzbs WHERE job_id = ?1)",
             params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio],
         )?;
         tx.execute(
             "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
              SELECT id, nzb_id, 'manual_override', original_name, 'manual', ?2, ?3
-             FROM catalog_files WHERE job_id = ?1",
+             FROM catalog_files WHERE nzb_id IN (SELECT nzb_id FROM job_nzbs WHERE job_id = ?1)",
             params![
                 id,
                 format!("job_meta kind={} tmdb={}", m.kind.as_str(), m.tmdb_id),
@@ -2406,11 +2406,8 @@ impl Store {
             ));
         }
         tx.execute("DELETE FROM assignments WHERE job_id = ?1", [id])?;
-        tx.execute(
-            "UPDATE catalog_files SET job_id = NULL WHERE job_id = ?1",
-            [id],
-        )?;
-        tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id = ?1", [id])?;
+        // Its NZBs stay in the catalog; `job_nzbs` keeps the record of
+        // which job produced them (readers join `jobs`, so it reads as no job).
         // history.db: no cascade across files
         tx.execute(
             "DELETE FROM job_unavailable_reports WHERE job_id = ?1",
@@ -2486,14 +2483,6 @@ impl Store {
                 )?;
                 tx.execute(
                     "DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)",
-                    [],
-                )?;
-                tx.execute(
-                    "UPDATE catalog_files SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
-                    [],
-                )?;
-                tx.execute(
-                    "UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
                     [],
                 )?;
                 // history.db: no cascade across files
@@ -3363,7 +3352,7 @@ impl Store {
                  WHERE c.size = ?1 AND c.sample_hash IS NOT NULL
                    AND n.state IN ('complete','verified')
                    AND (c.confidence <> 'unverified' OR n.state = 'verified')
-                   AND (c.job_id IS NULL OR c.job_id != ?2)
+                   AND c.nzb_id NOT IN (SELECT nzb_id FROM job_nzbs WHERE job_id = ?2)
                  LIMIT 1",
             )?;
             for f in &req.files {
@@ -3404,7 +3393,7 @@ impl Store {
                  WHERE c.size = ?1 AND c.sample_hash = ?2
                    AND n.state IN ('complete','verified')
                    AND (c.confidence <> 'unverified' OR n.state = 'verified')
-                   AND (c.job_id IS NULL OR c.job_id != ?3)
+                   AND c.nzb_id NOT IN (SELECT nzb_id FROM job_nzbs WHERE job_id = ?3)
                  LIMIT 32",
             )?;
             let rows = stmt.query_map(params![anchor_size, anchor_hash, job], |r| r.get(0))?;
@@ -3732,7 +3721,7 @@ impl Store {
                 }
                 return Err(StoreError::Conflict);
             }
-            tx.execute("INSERT INTO nzbs(id,job_id,provenance,state,size,xml_sha256,created_at) VALUES(?1,NULL,'local_generated','complete',?2,?3,?4)",params![id,req.nzb_xml.len() as i64,xml_sha,now])?;
+            tx.execute("INSERT INTO nzbs(id,provenance,state,size,xml_sha256,created_at) VALUES(?1,'local_generated','complete',?2,?3,?4)",params![id,req.nzb_xml.len() as i64,xml_sha,now])?;
             enqueue_replica(
                 &tx,
                 &id,
@@ -3804,7 +3793,7 @@ impl Store {
                     .as_ref()
                     .and_then(|m| m.tvdb_id)
                     .map(|x| x as i64);
-                tx.execute("INSERT INTO catalog_files(job_id,nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs,tvdb_id) VALUES(NULL,?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17,?18)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok(),quality,audio,media_json,duration_secs,tvdb])?;
+                tx.execute("INSERT INTO catalog_files(nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs,tvdb_id) VALUES(?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17,?18)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok(),quality,audio,media_json,duration_secs,tvdb])?;
             }
             tx.commit()?;
             Ok(true)
@@ -3906,9 +3895,13 @@ impl Store {
             }
             let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
             tx.execute(
-                "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at)
-                 VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
-                params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
+                "INSERT INTO nzbs (id, provenance, state, size, xml_sha256, created_at)
+                 VALUES (?1, 'local_generated', 'complete', ?2, ?3, ?4)",
+                params![nzb_id, req.nzb_xml.len() as i64, xml_sha, now],
+            )?;
+            tx.execute(
+                "INSERT INTO job_nzbs (nzb_id, job_id) VALUES (?1, ?2)",
+                params![nzb_id, job],
             )?;
             enqueue_replica(
                 &tx,
@@ -3950,10 +3943,10 @@ impl Store {
                 let sha_lower = f.sha256.to_ascii_lowercase();
                 let sample_lower = f.sample_hash.as_deref().map(str::to_ascii_lowercase);
                 tx.execute(
-                "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, sample_hash, provenance,
+                "INSERT INTO catalog_files (nzb_id, original_name, publish_name, size, sha256, sample_hash, provenance,
                     confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio,
                     media_info_json, original_path_json, duration_secs, match_source, match_status)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'local_generated', 'confirmed', ?8, ?9,
+                 SELECT ?2, ?3, ?4, ?5, ?6, ?7, 'local_generated', 'confirmed', ?8, ?9,
                     kind, tmdb_id, season, episode, quality, audio, ?10, ?11, ?12, ?13, ?14
                  FROM jobs WHERE id = ?1",
                 params![
@@ -4297,6 +4290,7 @@ impl Store {
         tx.execute("DELETE FROM replica_checks WHERE nzb_id = ?1", [nzb_id])?;
         tx.execute("DELETE FROM nzb_replicas WHERE nzb_id = ?1", [nzb_id])?;
         tx.execute("DELETE FROM local_publications WHERE nzb_id = ?1", [nzb_id])?;
+        tx.execute("DELETE FROM job_nzbs WHERE nzb_id = ?1", [nzb_id])?;
         tx.execute(
             "UPDATE external_nzb_jobs SET nzb_id = NULL WHERE nzb_id = ?1",
             [nzb_id],
@@ -4363,7 +4357,7 @@ impl Store {
         let c = self.read();
         let mut st = c.prepare(&format!(
             "SELECT {CATALOG_COLUMNS}
-             FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
+             FROM catalog_files cf WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
                AND (?2 IS NULL OR confidence = ?2) AND (?4 IS NULL OR kind = ?4)
              ORDER BY published_at DESC LIMIT ?3"
         ))?;
@@ -5192,20 +5186,20 @@ mod repeated_flag_tests {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// The stored flag is only a shortcut for `REPEATED`: the migration and
-    /// its triggers must use the very same expression.
+    /// The stored flag is only a shortcut for `REPEATED`: the triggers that
+    /// keep it (TEMP triggers of the split files) must use the very same
+    /// expression.
     #[test]
-    fn migration_uses_the_repeated_expression() {
-        let migration = squash(
-            MIGRATIONS
-                .iter()
-                .find(|m| m.contains("CREATE TRIGGER catalog_repeated_delete"))
-                .unwrap(),
-        );
+    fn triggers_use_the_repeated_expression() {
         let inner = squash(REPEATED);
-        assert!(migration.contains(&inner));
-        // backfill + 2 per two-key trigger + 1 per one-key trigger
-        assert_eq!(migration.matches(&inner).count(), 10);
+        assert!(inner.contains(crate::store::split::OWN_FILES));
+        let triggers = squash(&crate::store::split::trigger_sql().join("\n"));
+        let uses = triggers
+            .matches("EXISTS (SELECT 1 FROM catalog_files c")
+            .count();
+        assert!(uses > 0);
+        // every catalog lookup in them is the whole expression
+        assert_eq!(triggers.matches(&inner).count(), uses);
     }
 
     fn mismatches(store: &Store) -> i64 {

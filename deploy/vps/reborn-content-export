@@ -1,0 +1,47 @@
+#!/bin/sh
+# Exporta a stdout (zstd) una BD solo con contenido + NZB + subidas manuales,
+# para la copia nocturna del homeserver (`reborn-backup-gate export-db`).
+# Instalado en /usr/local/sbin/reborn-content-export; corre como `reborn`.
+#
+# Lee los ficheros separados (catalog.db y queue.db) cuando existen y, si
+# no, la base única de los coordinadores anteriores (coordinator.db), que
+# tras la separación queda congelada y no debe leerse. La salida es la
+# misma en los dos casos. El fichero temporal va al disco del sistema, no
+# al HDD donde trabaja el coordinador.
+set -eu
+DIR=${COORD_DIR:-/hdd/reborn}
+if [ -f "$DIR/catalog.db" ] && [ -f "$DIR/queue.db" ]; then
+  CAT="file:$DIR/catalog.db?mode=ro"
+  QUEUE="file:$DIR/queue.db?mode=ro"
+else
+  CAT="file:$DIR/coordinator.db?mode=ro"
+  QUEUE="$CAT"
+fi
+CAT_T="genres content_meta content_genres tmdb_meta tmdb_episode nzbs catalog_files"
+QUEUE_T="local_publications"
+list() { printf "'%s'," "$@" | sed 's/,$//'; }
+TMP=$(mktemp -d "${TMPDIR:-/var/tmp}/reborn-export.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+DB="$TMP/contenido.db"
+schema() { # $1 = source, $2 = type, rest = tables
+  src=$1; kind=$2; shift 2
+  sqlite3 "$src" ".timeout 60000" \
+    "SELECT sql||';' FROM sqlite_master WHERE type='$kind' AND sql IS NOT NULL AND tbl_name IN ($(list "$@"))"
+}
+{
+  echo "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
+  # Las referencias entre ficheros no existen en la base separada; en la
+  # copia, local_publications sigue apuntando a nzbs como antes.
+  schema "$CAT" table $CAT_T
+  schema "$QUEUE" table $QUEUE_T
+  echo ".timeout 60000"
+  echo "ATTACH '$CAT' AS c;"
+  echo "ATTACH '$QUEUE' AS q;"
+  echo "BEGIN;"
+  for t in $CAT_T; do echo "INSERT INTO main.$t SELECT * FROM c.$t;"; done
+  for t in $QUEUE_T; do echo "INSERT INTO main.$t SELECT * FROM q.$t;"; done
+  echo "COMMIT; DETACH c; DETACH q;"
+  schema "$CAT" index $CAT_T
+  schema "$QUEUE" index $QUEUE_T
+} | sqlite3 -bail "$DB" >/dev/null
+zstd -q -3 -c "$DB"
