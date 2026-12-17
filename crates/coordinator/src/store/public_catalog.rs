@@ -63,6 +63,8 @@ pub struct PublicItem {
     pub video: Option<String>,
     /// Audio codecs of the tracks, in order and without repeats (`EAC3,AC3`).
     pub audio_codecs: Option<String>,
+    /// Channel layout of the first audio track (`5.1`, `2.0`).
+    pub audio_channels: Option<String>,
     /// Subtitle languages (`spa,eng`).
     pub subs: Option<String>,
 }
@@ -84,7 +86,46 @@ pub struct MediaAttrs {
     pub hdr: Option<String>,
     pub video: Option<String>,
     pub audio_codecs: Option<String>,
+    /// Channel layout of the first audio track (`7.1`, `5.1`, `2.0`).
+    pub audio_channels: Option<String>,
     pub subs: Option<String>,
+}
+
+/// Channel layout label for a channel count: `8` → `7.1`, `6` → `5.1`,
+/// `2` → `2.0`, `1` → `1.0`; `None` for an unknown count.
+fn channel_layout(channels: i64) -> Option<String> {
+    match channels {
+        1 => Some("1.0".into()),
+        2 => Some("2.0".into()),
+        3 => Some("2.1".into()),
+        6 => Some("5.1".into()),
+        7 => Some("6.1".into()),
+        8 => Some("7.1".into()),
+        _ => None,
+    }
+}
+
+/// Channel layout written in a file name (`DDP5.1`, `AAC 2.0`, `7.1`).
+fn channel_layout_in_name(lower: &str) -> Option<String> {
+    let b = lower.as_bytes();
+    for layout in ["7.1", "5.1", "2.0"] {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(layout) {
+            let at = from + pos;
+            let end = at + layout.len();
+            // not inside a longer number (`15.1`, `v1.5.1`, `5.10`); a
+            // following `.1080p` or `.x265` is fine
+            let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+            let before_ok =
+                at == 0 || !(digit(at - 1) || (b[at - 1] == b'.' && at >= 2 && digit(at - 2)));
+            let after_ok = !digit(end);
+            if before_ok && after_ok {
+                return Some(layout.to_string());
+            }
+            from = at + 1;
+        }
+    }
+    None
 }
 
 /// Resolution label from container video dimensions (`height`/`width`),
@@ -339,7 +380,15 @@ pub fn media_attrs_with_quality(
         .and_then(|m| joined(m.audio.iter().map(|a| a.codec.clone())))
         .or_else(|| {
             joined(tokens.iter().filter_map(|t| {
-                let c = match *t {
+                // `ddp5`, `aac2` (from `DDP5.1`, `AAC2.0`): the codec with its
+                // channels glued on; exact names (`ac3`, `mp3`) are tried first
+                let bare = t.trim_end_matches(|c: char| c.is_ascii_digit());
+                let t = if matches!(*t, "ac3" | "eac3" | "mp3") || bare.len() < 3 {
+                    *t
+                } else {
+                    bare
+                };
+                let c = match t {
                     "atmos" => "Atmos",
                     "truehd" => "TrueHD",
                     "dtshd-ma" | "dts-hd" | "dtshd" => "DTSHD-MA",
@@ -356,6 +405,11 @@ pub fn media_attrs_with_quality(
                 Some(c.to_string())
             }))
         });
+    let audio_channels = info
+        .as_ref()
+        .and_then(|m| m.audio.first())
+        .and_then(|a| channel_layout(a.channels))
+        .or_else(|| channel_layout_in_name(&lower));
     let subs = info.as_ref().and_then(|m| {
         joined(
             m.subtitles
@@ -374,6 +428,7 @@ pub fn media_attrs_with_quality(
         hdr: hdr_label_from(info.as_ref(), quality, name),
         video,
         audio_codecs,
+        audio_channels,
         subs,
     }
 }
@@ -739,6 +794,7 @@ impl Store {
                         hdr: media.hdr,
                         video: media.video,
                         audio_codecs: media.audio_codecs,
+                        audio_channels: media.audio_channels,
                         subs: media.subs,
                     },
                 ))

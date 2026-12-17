@@ -316,7 +316,11 @@ pub fn matches_cats(item: &PublicItem, cats: &[u32]) -> bool {
     cats.iter().any(|&c| c == parent || c == sub)
 }
 
-/// Human title: `Name (Year) S01E02 1080p [spa,eng]`.
+/// Human title: `Name (Year) S01E02 1080p H.265 EAC3 5.1 [spa,eng]`.
+///
+/// Codec, main audio track and its channels go in the title because most
+/// clients (AIOStreams, Sonarr/Radarr custom formats) read them from the
+/// name, not from the `video`/`audio` attributes.
 pub fn display_title(i: &PublicItem) -> String {
     let mut t = match &i.title {
         Some(name) => name.clone(),
@@ -350,10 +354,61 @@ pub fn display_title(i: &PublicItem) -> String {
     if let Some(edition) = i.edition.as_deref().filter(|e| !e.is_empty()) {
         let _ = write!(t, " {edition}");
     }
+    if let Some(v) = i.video.as_deref().and_then(video_token) {
+        let _ = write!(t, " {v}");
+    }
+    let main_audio = i
+        .audio_codecs
+        .as_deref()
+        .and_then(|a| a.split(',').map(str::trim).find(|c| !c.is_empty()))
+        .and_then(audio_token);
+    if let Some(a) = main_audio {
+        let _ = write!(t, " {a}");
+        if let Some(ch) = i.audio_channels.as_deref().filter(|c| !c.is_empty()) {
+            let _ = write!(t, " {ch}");
+        }
+    }
     if let Some(langs) = audio_langs(i.audio.as_deref()) {
         let _ = write!(t, " [{langs}]");
     }
     t
+}
+
+/// Release-name token for a stored video codec (`h265` → `H.265`); `None`
+/// for a codec the usual name parsers would not recognise.
+fn video_token(codec: &str) -> Option<&'static str> {
+    Some(match codec.trim().to_ascii_lowercase().as_str() {
+        "h265" | "hevc" | "x265" => "H.265",
+        "h264" | "avc" | "x264" => "H.264",
+        "av1" => "AV1",
+        "vp9" => "VP9",
+        "xvid" => "XviD",
+        "mpeg-2" | "mpeg2" => "MPEG2",
+        _ => return None,
+    })
+}
+
+/// Release-name token for a stored audio codec (`DTSHD-MA` → `DTS-HD MA`);
+/// `None` for one the usual name parsers would not recognise.
+fn audio_token(codec: &str) -> Option<&'static str> {
+    Some(match codec.trim().to_ascii_lowercase().as_str() {
+        "atmos" => "Atmos",
+        "truehd" => "TrueHD",
+        "dtshd-ma" | "dts-hd ma" => "DTS-HD MA",
+        "dtshd-hra" | "dts-hd hra" => "DTS-HD HRA",
+        "dts-x" | "dtsx" => "DTS-X",
+        "dts-es" => "DTS-ES",
+        "dts" => "DTS",
+        "eac3" | "e-ac-3" | "ddp" => "EAC3",
+        "ac3" | "ac-3" => "AC3",
+        "aac" => "AAC",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "mp3" => "MP3",
+        "mp2" => "MP2",
+        "pcm" | "lpcm" => "LPCM",
+        _ => return None,
+    })
 }
 
 /// Audio languages as published: trimmed, comma-separated and with the
@@ -542,6 +597,8 @@ pub fn results_xml(
         if let Some(s) = &i.subs {
             attr("subs", s);
         }
+        // read by AIOStreams for the age of a result; same moment as pubDate
+        attr("usenetdate", &rfc_date(i.published_at));
         attr("files", "1");
         attr("grabs", "0");
         x.push_str("</item>\n");
@@ -583,6 +640,7 @@ mod tests {
             hdr: None,
             video: None,
             audio_codecs: None,
+            audio_channels: None,
             subs: None,
         }
     }
@@ -602,10 +660,16 @@ mod tests {
         let m = media_attrs(Some(json), Some(name));
         assert_eq!(m.audio_codecs.as_deref(), Some("TrueHD,AC3"));
         assert_eq!(m.subs.as_deref(), Some("spa,eng"));
+        assert_eq!(m.audio_channels.as_deref(), Some("7.1"));
         let mut i = item();
         i.video = m.video;
         i.audio_codecs = m.audio_codecs;
+        i.audio_channels = m.audio_channels;
         i.subs = m.subs;
+        assert_eq!(
+            display_title(&i),
+            "W.I.T.C.H. & co (2004) S02E08 HD H.265 TrueHD 7.1 [fra,ita,spa]"
+        );
         let x = results_xml("http://h", "k", &[i], 0, 1);
         assert!(x.contains(r#"name="video" value="h265""#), "{x}");
         assert!(x.contains(r#"name="audio" value="TrueHD,AC3""#), "{x}");
@@ -825,6 +889,10 @@ mod tests {
         assert!(x.contains("<newznab:attr name=\"category\" value=\"5040\"/>"));
         assert!(x.contains("value=\"A &lt;b&gt; name\""));
         assert!(x.contains("<pubDate>"));
+        assert!(
+            x.contains(r#"<newznab:attr name="usenetdate" value=""#),
+            "{x}"
+        );
         assert!(caps_xml().contains("tv-search available=\"yes\""));
     }
 
@@ -974,5 +1042,49 @@ mod tests {
         );
         assert_eq!(audio_langs(Some(" , ")), None);
         assert_eq!(audio_langs(None), None);
+    }
+
+    #[test]
+    fn codec_audio_and_channels_in_title() {
+        use crate::store::media_attrs;
+        // the name alone: channels written in it
+        let m = media_attrs(
+            None,
+            Some("Verano.Azul.S01E01.1080p.WEB-DL.DDP5.1.x265.mkv"),
+        );
+        assert_eq!(m.video.as_deref(), Some("h265"));
+        assert_eq!(m.audio_codecs.as_deref(), Some("EAC3"));
+        assert_eq!(m.audio_channels.as_deref(), Some("5.1"));
+        let m = media_attrs(None, Some("Peli.2021.AAC2.0.1080p.mkv"));
+        assert_eq!(m.audio_codecs.as_deref(), Some("AAC"));
+        assert_eq!(m.audio_channels.as_deref(), Some("2.0"));
+        // a version or a longer number is no channel layout
+        for name in ["Peli.v15.1.1080p.mkv", "Peli.v1.5.1.mkv", "Peli.5.10.mkv"] {
+            assert_eq!(media_attrs(None, Some(name)).audio_channels, None, "{name}");
+        }
+
+        let mut i = item();
+        i.video = Some("h265".into());
+        i.audio_codecs = Some("DTSHD-MA,AC3".into());
+        i.audio_channels = Some("5.1".into());
+        assert_eq!(
+            display_title(&i),
+            "W.I.T.C.H. & co (2004) S02E08 HD H.265 DTS-HD MA 5.1 [fra,ita,spa]"
+        );
+        // unknown codecs stay out of the title (still in the attributes);
+        // no channels without a known main audio codec
+        i.video = Some("wmv3".into());
+        i.audio_codecs = Some("WMA".into());
+        assert_eq!(
+            display_title(&i),
+            "W.I.T.C.H. & co (2004) S02E08 HD [fra,ita,spa]"
+        );
+        let x = results_xml("http://h", "k", &[i], 0, 1);
+        assert!(x.contains(r#"name="video" value="wmv3""#), "{x}");
+        // no media details: title as before
+        assert_eq!(
+            display_title(&item()),
+            "W.I.T.C.H. & co (2004) S02E08 HD [fra,ita,spa]"
+        );
     }
 }
