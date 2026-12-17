@@ -40,42 +40,23 @@ pub fn spawn_reaper(store: store::Store, every: Duration) -> tokio::task::JoinHa
     })
 }
 
-/// Background database upkeep: every 10 minutes the WAL is checkpointed and
-/// truncated; every 6 hours (first run 10 minutes after start) the history
-/// nothing reads any more is pruned (see `store::retention`) and the planner
-/// statistics are refreshed.
+/// Background database upkeep: every 6 hours (first run 10 minutes after
+/// start) the history nothing reads any more is pruned, a little at a time
+/// (see `store::retention`).
 pub fn spawn_maintenance(store: store::Store) -> tokio::task::JoinHandle<()> {
-    const TICK: Duration = Duration::from_secs(600);
-    const PRUNE_EVERY: u32 = 36;
+    const FIRST: Duration = Duration::from_secs(600);
+    const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
     tokio::spawn(async move {
-        let mut tick = 0u32;
+        tokio::time::sleep(FIRST).await;
         loop {
-            tokio::time::sleep(TICK).await;
-            if tick.is_multiple_of(PRUNE_EVERY) {
-                prune_history(
-                    &store,
-                    PRUNE_WINDOW,
-                    PRUNE_MAX_PER_PASS,
-                    Duration::from_millis(100),
-                )
-                .await;
-                if let Err(e) = store.run(|s| s.optimize()).await {
-                    tracing::warn!(error = %e, "PRAGMA optimize failed");
-                }
-            }
-            tick = tick.wrapping_add(1);
-            match store.run(|s| s.checkpoint()).await {
-                Ok((busy, frames, done)) if busy != 0 || frames != done => {
-                    tracing::info!(
-                        busy,
-                        frames,
-                        done,
-                        "WAL checkpoint incomplete (a reader held it)"
-                    )
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "WAL checkpoint failed"),
-            }
+            prune_history(
+                &store,
+                PRUNE_WINDOW,
+                PRUNE_MAX_PER_PASS,
+                Duration::from_millis(300),
+            )
+            .await;
+            tokio::time::sleep(EVERY).await;
         }
     })
 }

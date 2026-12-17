@@ -1338,8 +1338,8 @@ struct Readers {
 }
 
 /// Per-connection settings shared by the writer and the readers: a bounded
-/// WAL (it is truncated back to this size after a checkpoint instead of
-/// staying at its peak), memory-mapped reads, a larger page cache and
+/// WAL (when SQLite's own automatic checkpoint lets it start over, the file
+/// is truncated back to this size instead of staying at its peak), memory-mapped reads, a larger page cache and
 /// in-memory temporary b-trees for sorts.
 fn tune(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -1533,12 +1533,10 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         tune(&conn)?;
         Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect()).to_latest(&mut conn)?;
-        // Planner statistics: the database never had any (`sqlite_stat1`),
-        // so the planner guessed which index to use. `0x10002` analyses the
-        // tables that need it, `analysis_limit` keeps that to a sample of
-        // each index instead of a read of the whole file.
-        conn.pragma_update(None, "analysis_limit", 1000)?;
-        conn.execute_batch("PRAGMA optimize = 0x10002;")?;
+        // No ANALYZE here: on a cold spinning disk it read sample pages of
+        // every index for minutes before the coordinator could listen (the
+        // 0.1.50 start, rolled back). Planner statistics are a separate,
+        // planned step.
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             readers: Arc::default(),
@@ -1568,29 +1566,6 @@ impl Store {
             }
         }
         conns[start].lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Keeps the planner statistics current (cheap when nothing changed).
-    pub fn optimize(&self) -> Result<(), StoreError> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute_batch("PRAGMA optimize;")?;
-        Ok(())
-    }
-
-    /// Copies the WAL back into the database and truncates it, so it does
-    /// not stay at the size of its last burst. Returns SQLite's
-    /// `(busy, log frames, checkpointed frames)`; busy means a reader kept
-    /// part of it and the next call finishes the job.
-    pub fn checkpoint(&self) -> Result<(i64, i64, i64), StoreError> {
-        Ok(self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?)
     }
 
     /// Runs `f` on the blocking pool (rusqlite is synchronous).

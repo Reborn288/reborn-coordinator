@@ -208,8 +208,6 @@ fn retention_keeps_open_work_and_recent_history() {
     // A second sweep finds nothing more and the queue still works.
     assert!(prune_all(&s, T0).iter().all(|(_, n)| *n == 0));
     assert_eq!(s.job(&open.job_id).unwrap().id, open.job_id);
-    s.checkpoint().unwrap();
-    s.optimize().unwrap();
 }
 
 /// A pass stops a table once it deleted `max_rows`; the next pass resumes.
