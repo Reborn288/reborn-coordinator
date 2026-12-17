@@ -98,7 +98,7 @@ impl Store {
         q: &ListQuery,
         now: i64,
     ) -> Result<(Vec<ListEntry>, i64), StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let state_filter = if super::spools::omicron_available(&c, now)? {
             "n.state = 'verified'"
         } else {

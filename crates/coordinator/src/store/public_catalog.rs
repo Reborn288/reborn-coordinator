@@ -690,7 +690,7 @@ impl Store {
             args.push(Value::Text(like_escape(t)));
             args.push(Value::Text(like_escape(t)));
         }
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let state_filter = if super::spools::omicron_available(&c, now)? {
             "n.state = 'verified'"
         } else {

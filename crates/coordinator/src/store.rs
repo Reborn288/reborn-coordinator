@@ -846,6 +846,7 @@ mod public_catalog;
 mod public_lists;
 mod replica;
 mod replica_tasks;
+mod retention;
 mod rounds;
 mod spools;
 mod tmdb;
@@ -874,6 +875,7 @@ pub use replica::{
 pub use replica_tasks::{
     CheckNow, NzbReplicaSummary, ReplicaLease, ReplicaPlan, ReplicaShard, enqueue_replica,
 };
+pub use retention::{EVENTS_RETENTION_SECS, PruneStep, Pruned, RETENTION_SECS};
 pub use rounds::MAX_ROUNDS;
 pub(crate) use spools::FALLBACK;
 pub use tmdb::{MediaKey, WorkerActivity};
@@ -1317,8 +1319,35 @@ pub enum ClaimOutcome {
 
 #[derive(Clone)]
 pub struct Store {
+    /// The only connection that writes (claims, heartbeats, publications…).
     conn: Arc<Mutex<Connection>>,
+    /// Read-only connections next to the writer: in WAL mode they read while
+    /// it writes, so public searches and panel listings no longer queue
+    /// behind claims and heartbeats (nor a slow search behind the queue).
+    readers: Arc<Readers>,
     pub settings: QueueSettings,
+}
+
+/// Default number of read-only connections of a file-backed store.
+pub const DEFAULT_READERS: usize = 4;
+
+#[derive(Default)]
+struct Readers {
+    conns: Vec<Mutex<Connection>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+/// Per-connection settings shared by the writer and the readers: a bounded
+/// WAL (it is truncated back to this size after a checkpoint instead of
+/// staying at its peak), memory-mapped reads, a larger page cache and
+/// in-memory temporary b-trees for sorts.
+fn tune(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
+    conn.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
+    conn.pragma_update(None, "cache_size", -64 * 1024)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
 }
 
 fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -1468,7 +1497,30 @@ fn kind_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Kind>> {
 
 impl Store {
     pub fn open(path: &Path, settings: QueueSettings) -> Result<Self, StoreError> {
-        Self::init(Connection::open(path)?, settings)
+        Self::open_with_readers(path, settings, DEFAULT_READERS)
+    }
+
+    /// Opens a file-backed store with `readers` read-only connections (0
+    /// reads through the writer, like an in-memory store).
+    pub fn open_with_readers(
+        path: &Path,
+        settings: QueueSettings,
+        readers: usize,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::init(Connection::open(path)?, settings)?;
+        let mut conns = Vec::with_capacity(readers);
+        for _ in 0..readers {
+            let c = Connection::open(path)?;
+            tune(&c)?;
+            // Belt and braces: a statement on a reader can never write.
+            c.pragma_update(None, "query_only", "ON")?;
+            conns.push(Mutex::new(c));
+        }
+        store.readers = Arc::new(Readers {
+            conns,
+            next: Default::default(),
+        });
+        Ok(store)
     }
 
     pub fn open_in_memory(settings: QueueSettings) -> Result<Self, StoreError> {
@@ -1479,12 +1531,66 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        tune(&conn)?;
         Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect()).to_latest(&mut conn)?;
+        // Planner statistics: the database never had any (`sqlite_stat1`),
+        // so the planner guessed which index to use. `0x10002` analyses the
+        // tables that need it, `analysis_limit` keeps that to a sample of
+        // each index instead of a read of the whole file.
+        conn.pragma_update(None, "analysis_limit", 1000)?;
+        conn.execute_batch("PRAGMA optimize = 0x10002;")?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::default(),
             settings,
         })
+    }
+
+    /// A connection for statements that only read. A free reader if there
+    /// is one, else waits for one; stores without readers (in memory) read
+    /// through the writer.
+    pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, Connection> {
+        use std::sync::TryLockError;
+        let conns = &self.readers.conns;
+        if conns.is_empty() {
+            return self.conn.lock().unwrap();
+        }
+        let start = self
+            .readers
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % conns.len();
+        for i in 0..conns.len() {
+            match conns[(start + i) % conns.len()].try_lock() {
+                Ok(g) => return g,
+                Err(TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+        conns[start].lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keeps the planner statistics current (cheap when nothing changed).
+    pub fn optimize(&self) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    /// Copies the WAL back into the database and truncates it, so it does
+    /// not stay at the size of its last burst. Returns SQLite's
+    /// `(busy, log frames, checkpointed frames)`; busy means a reader kept
+    /// part of it and the next call finishes the job.
+    pub fn checkpoint(&self) -> Result<(i64, i64, i64), StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
     }
 
     /// Runs `f` on the blocking pool (rusqlite is synchronous).
@@ -1573,7 +1679,7 @@ impl Store {
         offline_after: i64,
         day_start: i64,
     ) -> Result<reborn_protocol::NetworkOverview, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let q = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
             Ok(c.query_row(sql, p, |r| r.get::<_, Option<i64>>(0))?
                 .unwrap_or(0)
@@ -1658,7 +1764,7 @@ impl Store {
     ) -> Result<CommunitySnapshot, StoreError> {
         use reborn_protocol::{ActiveUpload, OnlineCollaborator, RankingEntry, RecentUpload};
         use std::collections::HashMap;
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let hidden = respect_hidden
             && c.query_row(
                 "SELECT value FROM settings WHERE key = ?1",
@@ -2070,7 +2176,7 @@ impl Store {
     }
 
     pub fn job(&self, id: &str) -> Result<JobRow, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         c.query_row(
             &format!("SELECT {} FROM jobs WHERE id = ?1", *JOB_COLS),
             [id],
@@ -2115,7 +2221,7 @@ impl Store {
         offset: i64,
     ) -> Result<(Vec<JobRow>, i64), StoreError> {
         let (filter, args) = f.sql();
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let total: i64 = c.query_row(
             &format!("SELECT COUNT(*) FROM jobs WHERE {filter}"),
             rusqlite::params_from_iter(args.iter()),
@@ -2597,7 +2703,7 @@ impl Store {
     }
 
     pub fn list_workers(&self, now: i64, offline_after: i64) -> Result<Vec<WorkerRow>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let rates = self.upload_rates_in(&c, now)?;
         let mut st = c.prepare(
             "SELECT id, name, platform, app_version, status, status_detail, revoked, last_seen, created_at,
@@ -3423,7 +3529,7 @@ impl Store {
                 return Err(StoreError::Invalid("invalid sample_hash".into()));
             }
         }
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         if req.files.iter().any(|f| f.sample_hash.is_none()) {
             let mut s = c.prepare_cached("SELECT 1 FROM catalog_files f JOIN nzbs n ON n.id=f.nzb_id WHERE f.size=?1 AND f.sample_hash IS NOT NULL AND n.state IN ('complete','verified') AND (f.confidence <> 'unverified' OR n.state='verified') LIMIT 1")?;
             for f in &req.files {
@@ -4093,7 +4199,7 @@ impl Store {
     // ───────────── NZB / catalog / stats ─────────────
 
     pub fn nzb_path(&self, nzb_dir: &Path, id: &str) -> Result<std::path::PathBuf, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let exists: Option<String> = c
             .query_row("SELECT id FROM nzbs WHERE id = ?1", [id], |r| r.get(0))
             .optional()?;
@@ -4213,7 +4319,7 @@ impl Store {
         kind: Option<Kind>,
         limit: i64,
     ) -> Result<Vec<CatalogRow>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(&format!(
             "SELECT {CATALOG_COLUMNS}
              FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
@@ -4238,7 +4344,7 @@ impl Store {
         catalog_file_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<CatalogEventRow>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT id, catalog_file_id, nzb_id, event_type, original_name, normalized_name, match_source, detail, created_at
              FROM catalog_events
@@ -4267,7 +4373,7 @@ impl Store {
         &self,
         limit: usize,
     ) -> Result<Vec<CatalogPendingItem>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let now = crate::api::now();
         let mut st = c.prepare(
             "SELECT cf.id, cf.nzb_id, cf.original_name, cf.original_path_json, cf.size, cf.kind, cf.tmdb_id,
@@ -4290,7 +4396,7 @@ impl Store {
     }
 
     pub fn catalog_pending_item(&self, id: i64) -> Result<Option<CatalogPendingItem>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         c.query_row(
             "SELECT id, nzb_id, original_name, original_path_json, size, kind, tmdb_id, season, episode,
                 quality, audio, media_info_json, match_source, normalized_name, tvdb_id
@@ -4337,7 +4443,7 @@ impl Store {
         season: Option<i64>,
         episode: Option<i64>,
     ) -> Result<Option<CachedTmdbMeta>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let row: Option<(String, Option<i32>, Option<i64>)> = c
             .query_row(
                 "SELECT title, year, runtime_mins FROM tmdb_meta
@@ -4498,7 +4604,7 @@ impl Store {
     }
 
     pub fn stats(&self, now: i64, offline_after: i64) -> Result<Stats, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let q = |sql: &str| -> Result<i64, StoreError> {
             Ok(c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))?
                 .unwrap_or(0))
@@ -5249,5 +5355,60 @@ mod repeated_flag_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reader_pool_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn settings() -> QueueSettings {
+        QueueSettings {
+            lease_secs: 100,
+            heartbeat_secs: 30,
+            max_attempts: 3,
+        }
+    }
+
+    /// A read answers while the writer is held (a long claim or a slow
+    /// write), because it goes through a reader connection.
+    #[test]
+    fn reads_do_not_wait_for_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("c.db"), settings()).unwrap();
+        s.import_links("https://hoster.example/a", 0, 1).unwrap();
+        let id = s.jobs_page(&JobFilter::default(), 10, 0).unwrap().0[0]
+            .id
+            .clone();
+
+        let writer = s.conn.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = s.clone();
+        let t = std::thread::spawn(move || {
+            tx.send(reader.job(&id).map(|j| j.id)).unwrap();
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        t.join().unwrap();
+        assert!(got.expect("read waited for the writer").is_ok());
+    }
+
+    /// Readers can never write, even by mistake.
+    #[test]
+    fn readers_are_query_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("c.db"), settings()).unwrap();
+        let err = s
+            .read()
+            .execute("INSERT INTO settings (key, value) VALUES ('x', 'y')", [])
+            .unwrap_err();
+        assert!(err.to_string().contains("readonly"), "{err}");
+        // An in-memory store reads through its writer.
+        let m = Store::open_in_memory(settings()).unwrap();
+        assert!(m.readers.conns.is_empty());
+        m.read()
+            .execute("INSERT INTO settings (key, value) VALUES ('x', 'y')", [])
+            .unwrap();
     }
 }

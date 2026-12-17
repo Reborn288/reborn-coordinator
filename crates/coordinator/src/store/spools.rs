@@ -263,7 +263,7 @@ impl Store {
     }
 
     pub fn replica_spools(&self, now: i64) -> Result<Vec<SpoolView>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT f.spool, f.worker_id, p.seen_at
              FROM replica_fingerprints f JOIN replica_peers p ON p.worker_id = f.worker_id

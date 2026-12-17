@@ -270,7 +270,7 @@ impl Store {
 
     /// TMDB genre ids of a title (sorted).
     pub fn content_genres(&self, kind: Kind, tmdb_id: i64) -> Result<Vec<i64>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT genre_id FROM content_genres WHERE kind = ?1 AND tmdb_id = ?2 ORDER BY genre_id",
         )?;
@@ -284,7 +284,7 @@ impl Store {
         kind: Kind,
         tmdb_id: i64,
     ) -> Result<Option<String>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         Ok(c.query_row(
             "SELECT release_date FROM content_meta WHERE kind = ?1 AND tmdb_id = ?2",
             params![kind.as_str(), tmdb_id],

@@ -285,7 +285,7 @@ pub(super) fn mark_unavailable_and_requeue_tx(
 impl Store {
     /// Lists all configured replica verification accounts (runtime representation).
     pub fn replica_accounts(&self) -> Result<Vec<ReplicaAccount>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         load_accounts_conn(&c)
     }
 

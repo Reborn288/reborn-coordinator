@@ -101,7 +101,7 @@ impl Store {
     /// report; once it stops, the figure is held for two heartbeats and then
     /// falls as time passes, reaching 0 when the window is empty.
     pub fn worker_upload_rates(&self, now: i64) -> Result<HashMap<String, i64>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         self.upload_rates_in(&c, now)
     }
 

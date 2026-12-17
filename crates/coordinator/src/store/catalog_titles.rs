@@ -62,7 +62,7 @@ impl Store {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let total: i64 = c.query_row(
             &format!("SELECT COUNT(DISTINCT title_key) FROM ({FILTERED})"),
             named_params! {

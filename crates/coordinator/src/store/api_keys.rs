@@ -165,7 +165,7 @@ fn prefix(key: &str) -> String {
 impl Store {
     /// Every key, newest first.
     pub fn list_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(&format!(
             "SELECT {COLUMNS} FROM api_keys ORDER BY created_at DESC, id"
         ))?;
@@ -341,7 +341,7 @@ impl Store {
 
     /// Daily usage of a key from `from_day` on (days without use are left out).
     pub fn api_key_usage(&self, id: &str, from_day: i64) -> Result<Vec<ApiKeyUsage>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT day, searches, lists, grabs, limited FROM api_key_usage
              WHERE key_id = ?1 AND day >= ?2 ORDER BY day",
@@ -363,7 +363,7 @@ impl Store {
         &self,
         from_day: i64,
     ) -> Result<Vec<(String, ApiKeyUsage)>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT key_id, day, searches, lists, grabs, limited FROM api_key_usage
              WHERE day >= ?1",

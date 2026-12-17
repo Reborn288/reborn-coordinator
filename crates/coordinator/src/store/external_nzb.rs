@@ -182,7 +182,7 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<ExternalNzbJob>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut s = c.prepare(&format!(
             "SELECT {COLS} FROM external_nzb_jobs ORDER BY created_at DESC,guid DESC LIMIT ?1 OFFSET ?2"
         ))?;
@@ -193,18 +193,18 @@ impl Store {
     }
 
     pub fn external_nzb_counts(&self) -> Result<BTreeMap<String, i64>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut stmt = c.prepare("SELECT state, COUNT(*) FROM external_nzb_jobs GROUP BY state")?;
         Ok(stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?)
     }
     pub fn external_nzb_job(&self, g: &str) -> Result<ExternalNzbJob, StoreError> {
-        get(&self.conn.lock().unwrap(), &canonical_guid(g)?)
+        get(&self.read(), &canonical_guid(g)?)
     }
     pub fn external_nzb_media(&self, g: &str) -> Result<Vec<MediaMeta>, StoreError> {
         let g = canonical_guid(g)?;
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut s=c.prepare("SELECT kind,tmdb_id,season,episode,quality,audio FROM external_nzb_media WHERE guid=?1 ORDER BY kind,tmdb_id,season,episode")?;
         let rows = s.query_map([g], |r| {
             let k: String = r.get(0)?;

@@ -1039,7 +1039,7 @@ impl Store {
     }
 
     pub fn public_nzb_visible_at(&self, id: &str, now: i64) -> Result<bool, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let gated = omicron_available(&c, now)?;
         let state: Option<String> = c
             .query_row("SELECT state FROM nzbs WHERE id = ?1", [id], |r| r.get(0))
@@ -1054,7 +1054,7 @@ impl Store {
         &self,
         ids: &[String],
     ) -> Result<HashMap<String, NzbReplicaSummary>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut summaries = HashMap::new();
         for batch in ids.chunks(400) {
             let marks = vec!["?"; batch.len()].join(",");
@@ -1110,7 +1110,7 @@ impl Store {
     }
 
     pub fn replica_stats(&self, now: i64) -> Result<ReplicaStats, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let (verified, pending, incomplete, unavailable) = c.query_row(
             "SELECT COALESCE(SUM(status = 'verified'), 0), COALESCE(SUM(status = 'pending'), 0),
                     COALESCE(SUM(status = 'incomplete'), 0), COALESCE(SUM(status = 'unavailable'), 0)

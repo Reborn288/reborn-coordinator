@@ -27,7 +27,7 @@ impl Store {
         let mut unique: Vec<&String> = ids.iter().collect();
         unique.sort();
         unique.dedup();
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut out = HashMap::new();
         for batch in unique.chunks(400) {
             let marks = vec!["?"; batch.len()].join(",");

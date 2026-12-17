@@ -36,7 +36,7 @@ impl Store {
     /// Films/series and episodes referenced by jobs or the catalog that are
     /// not cached yet (or whose retry time has come). Titles first.
     pub fn tmdb_wanted(&self, now: i64, limit: usize) -> Result<Vec<Wanted>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut out = Vec::new();
         let mut st = c.prepare_cached(
@@ -209,7 +209,7 @@ impl Store {
         &self,
         keys: impl IntoIterator<Item = MediaKey>,
     ) -> Result<HashMap<MediaKey, TmdbView>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut title = c.prepare_cached(
             "SELECT status, title, year, overview, poster_path FROM tmdb_meta WHERE kind = ?1 AND tmdb_id = ?2",
         )?;
@@ -276,7 +276,7 @@ impl Store {
 
     /// (titles cached, ids still to look up) for the settings page.
     pub fn tmdb_counts(&self, now: i64) -> Result<(i64, i64), StoreError> {
-        let cached: i64 = self.conn.lock().unwrap().query_row(
+        let cached: i64 = self.read().query_row(
             "SELECT COUNT(*) FROM tmdb_meta WHERE status = 'ok'",
             [],
             |r| r.get(0),
@@ -287,7 +287,7 @@ impl Store {
 
     /// Display titles that workers reported for these jobs.
     pub fn job_titles(&self, ids: &[String]) -> Result<HashMap<String, String>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st =
             c.prepare_cached("SELECT title FROM jobs WHERE id = ?1 AND title IS NOT NULL")?;
         let mut out = HashMap::new();
@@ -301,7 +301,7 @@ impl Store {
 
     /// Catalog files published at or after `since`.
     pub fn published_since(&self, since: i64) -> Result<i64, StoreError> {
-        Ok(self.conn.lock().unwrap().query_row(
+        Ok(self.read().query_row(
             "SELECT COUNT(*) FROM catalog_files WHERE published_at >= ?1",
             [since],
             |r| r.get(0),
@@ -310,7 +310,7 @@ impl Store {
 
     /// What every worker with an active assignment is uploading.
     pub fn worker_activity(&self, now: i64) -> Result<HashMap<String, WorkerActivity>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare_cached(
             "SELECT a.worker_id, j.id, j.title, j.kind, j.tmdb_id, j.season, j.episode, a.upload_bps,
                     j.bytes_total, j.bytes_confirmed

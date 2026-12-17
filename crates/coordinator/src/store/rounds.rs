@@ -98,7 +98,7 @@ impl Store {
         &self,
         ids: &[String],
     ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
-        let c = self.conn.lock().unwrap();
+        let c = self.read();
         let mut st = c.prepare_cached("SELECT rounds FROM jobs WHERE id = ?1")?;
         let mut out = std::collections::HashMap::new();
         for id in ids {
