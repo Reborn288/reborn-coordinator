@@ -559,55 +559,78 @@ impl Store {
         q: &PublicQuery,
         now: i64,
     ) -> Result<(Vec<PublicItem>, i64), StoreError> {
-        let mut filters = vec![
-            "(c.tmdb_id IS NOT NULL OR c.tvdb_id IS NOT NULL)",
-            "c.kind IS NOT NULL",
-            "COALESCE(c.match_status, 'confirmed') = 'confirmed'",
+        // With a TVDB or IMDb id the matching rows are picked by id through
+        // their own indexes (`c.id IN (…)`), and the outer kind/season/episode
+        // tests are kept off the indexes (`+c.…`): otherwise SQLite walks
+        // every entry of the kind (all series) for each search, which in
+        // production took minutes and held the store (0.1.46).
+        let by_ids = q.tvdb_id.is_some() || q.imdb_id.is_some();
+        let p = if by_ids { "+" } else { "" };
+        let mut filters: Vec<String> = vec![
+            "(c.tmdb_id IS NOT NULL OR c.tvdb_id IS NOT NULL)".into(),
+            format!("{p}c.kind IS NOT NULL"),
+            "COALESCE(c.match_status, 'confirmed') = 'confirmed'".into(),
         ];
         let mut args: Vec<Value> = vec![];
         if let Some(k) = q.kind {
-            filters.push("c.kind = ?");
+            filters.push(format!("{p}c.kind = ?"));
             args.push(Value::Text(k.as_str().into()));
         }
-        // any of the ids asked; an entry linking a TVDB/IMDb id to a TMDB
-        // title makes every entry of that title match it
-        let mut ids: Vec<&str> = vec![];
-        if let Some(id) = q.tmdb_id {
-            ids.push("c.tmdb_id = ?");
+        if by_ids {
+            // any of the ids asked; an entry linking a TVDB/IMDb id to a
+            // TMDB title makes every entry of that title match it
+            let mut parts: Vec<&str> = vec![];
+            if let Some(id) = q.tmdb_id {
+                // `catalog_kind` starts with the kind
+                match q.kind {
+                    Some(k) => {
+                        parts.push("SELECT id FROM catalog_files WHERE kind = ? AND tmdb_id = ?");
+                        args.push(Value::Text(k.as_str().into()));
+                    }
+                    None => parts.push(
+                        "SELECT id FROM catalog_files WHERE kind IN ('movie','series') AND tmdb_id = ?",
+                    ),
+                }
+                args.push(Value::Integer(id));
+            }
+            if let Some(id) = q.tvdb_id {
+                parts.push("SELECT id FROM catalog_files WHERE tvdb_id = ?");
+                parts.push(
+                    "SELECT y.id FROM catalog_files y WHERE (y.kind, y.tmdb_id) IN
+                        (SELECT x.kind, x.tmdb_id FROM catalog_files x
+                          WHERE x.tvdb_id = ? AND x.tmdb_id IS NOT NULL)",
+                );
+                args.push(Value::Integer(id));
+                args.push(Value::Integer(id));
+            }
+            if let Some(id) = q.imdb_id.as_deref() {
+                parts.push("SELECT id FROM catalog_files WHERE imdb_id = ?");
+                parts.push(
+                    "SELECT y.id FROM catalog_files y WHERE (y.kind, y.tmdb_id) IN
+                        (SELECT x.kind, x.tmdb_id FROM catalog_files x
+                          WHERE x.imdb_id = ? AND x.tmdb_id IS NOT NULL)",
+                );
+                args.push(Value::Text(id.into()));
+                args.push(Value::Text(id.into()));
+            }
+            filters.push(format!("c.id IN ({})", parts.join(" UNION ALL ")));
+        } else if let Some(id) = q.tmdb_id {
+            filters.push("c.tmdb_id = ?".into());
             args.push(Value::Integer(id));
-        }
-        if let Some(id) = q.tvdb_id {
-            ids.push(
-                "c.tvdb_id = ? OR (c.kind, c.tmdb_id) IN (SELECT x.kind, x.tmdb_id FROM catalog_files x
-                     WHERE x.tvdb_id = ? AND x.tmdb_id IS NOT NULL)",
-            );
-            args.push(Value::Integer(id));
-            args.push(Value::Integer(id));
-        }
-        if let Some(id) = q.imdb_id.as_deref() {
-            ids.push(
-                "c.imdb_id = ? OR (c.kind, c.tmdb_id) IN (SELECT x.kind, x.tmdb_id FROM catalog_files x
-                     WHERE x.imdb_id = ? AND x.tmdb_id IS NOT NULL)",
-            );
-            args.push(Value::Text(id.into()));
-            args.push(Value::Text(id.into()));
-        }
-        let ids_filter = format!("({})", ids.join(" OR "));
-        if !ids.is_empty() {
-            filters.push(&ids_filter);
         }
         if let Some(s) = q.season {
-            filters.push("c.season = ?");
+            filters.push(format!("{p}c.season = ?"));
             args.push(Value::Integer(s));
         }
         if let Some(e) = q.episode {
-            filters.push("c.episode = ?");
+            filters.push(format!("{p}c.episode = ?"));
             args.push(Value::Integer(e));
         }
         if let Some(t) = q.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             filters.push(
                 "(COALESCE(m.title, cm.title) LIKE ? ESCAPE '\\'
-                  OR (c.tmdb_id IS NULL AND c.original_path_json LIKE ? ESCAPE '\\'))",
+                  OR (c.tmdb_id IS NULL AND c.original_path_json LIKE ? ESCAPE '\\'))"
+                    .into(),
             );
             args.push(Value::Text(like_escape(t)));
             args.push(Value::Text(like_escape(t)));
