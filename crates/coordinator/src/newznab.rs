@@ -283,6 +283,9 @@ pub fn display_title(i: &PublicItem) -> String {
     if let Some(extra) = i.quality_extra.as_deref().filter(|e| !e.is_empty()) {
         let _ = write!(t, " {extra}");
     }
+    if let Some(edition) = i.edition.as_deref().filter(|e| !e.is_empty()) {
+        let _ = write!(t, " {edition}");
+    }
     if let Some(langs) = audio_langs(i.audio.as_deref()) {
         let _ = write!(t, " [{langs}]");
     }
@@ -451,6 +454,9 @@ pub fn results_xml(
         if let Some(r) = i.resolution.as_deref().filter(|r| !r.trim().is_empty()) {
             attr("resolution", r);
         }
+        if let Some(e) = i.edition.as_deref().filter(|e| !e.trim().is_empty()) {
+            attr("edition", e);
+        }
         if let Some(v) = &i.video {
             attr("video", v);
         }
@@ -488,6 +494,7 @@ mod tests {
             episode: Some(8),
             resolution: Some("HD".into()),
             quality_extra: None,
+            edition: None,
             audio: Some("fra,ita,esp".into()),
             size: 292_472_584,
             published_at: 1_796_400_000,
@@ -525,6 +532,50 @@ mod tests {
         assert!(x.contains(r#"name="video" value="h265""#), "{x}");
         assert!(x.contains(r#"name="audio" value="TrueHD,AC3""#), "{x}");
         assert!(x.contains(r#"name="subs" value="spa,eng""#), "{x}");
+    }
+
+    #[test]
+    fn edition_from_file_name_in_title_and_attr() {
+        use crate::store::media_attrs_with_quality;
+        let json =
+            r#"{"width":3840,"height":2160,"video_codec":"h265","hdr_format":"","audio":[]}"#;
+        let name = "Spider-Man - No Way Home (2021) (IMAX) [tmdbid=634649] 4k [eng, spa] [TrueHD, AC3] [8ch, 6ch] (h265) (110,45 G).mkv";
+        let m = media_attrs_with_quality(Some(json), Some("2160p"), Some(name));
+        assert_eq!(m.edition.as_deref(), Some("IMAX"));
+        let mut i = item();
+        i.kind = Kind::Movie;
+        i.season = None;
+        i.episode = None;
+        i.episode_name = None;
+        i.title = Some("Spider-Man: No Way Home".into());
+        i.year = Some(2021);
+        i.audio = Some("eng,spa".into());
+        i.resolution = m.resolution;
+        i.quality_extra = m.quality_extra;
+        i.edition = m.edition;
+        assert_eq!(
+            display_title(&i),
+            "Spider-Man: No Way Home (2021) 2160p IMAX [eng,spa]"
+        );
+        let x = results_xml("http://h", "k", &[i], 0, 1);
+        assert!(x.contains(r#"name="edition" value="IMAX""#), "{x}");
+
+        // longer editions keep their full name
+        let m = media_attrs_with_quality(None, None, Some("Aliens.1986.Directors.Cut.1080p.mkv"));
+        assert_eq!(m.edition.as_deref(), Some("Director's Cut"));
+        // the catalog quality already says it: not repeated
+        let m = media_attrs_with_quality(None, Some("2160p IMAX"), Some(name));
+        assert_eq!(m.quality_extra.as_deref(), Some("IMAX"));
+        assert_eq!(m.edition, None);
+        // no edition in the name: no attribute, title unchanged
+        let m = media_attrs_with_quality(
+            Some(json),
+            Some("2160p"),
+            Some("Spider-Man - No Way Home (2021) [tmdbid=634649] 4k Dolby Vision.mkv"),
+        );
+        assert_eq!(m.edition, None);
+        let x = results_xml("http://h", "k", &[item()], 0, 1);
+        assert!(!x.contains(r#"name="edition""#), "{x}");
     }
 
     #[test]

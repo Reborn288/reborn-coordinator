@@ -33,6 +33,9 @@ pub struct PublicItem {
     /// column (e.g. `Remux`, `BDRip`, `(R)`), shown in the title without
     /// polluting the `resolution` attribute.
     pub quality_extra: Option<String>,
+    /// Movie edition taken from the uploaded file name (`IMAX`,
+    /// `Extended Edition`, `Director's Cut`…), shown in the title.
+    pub edition: Option<String>,
     pub audio: Option<String>,
     pub size: i64,
     pub published_at: i64,
@@ -65,6 +68,9 @@ pub struct MediaAttrs {
     /// Non-resolution, non-HDR qualifiers preserved from the catalog `quality`
     /// column (e.g. `Remux`, `BDRip`, `(R)`).
     pub quality_extra: Option<String>,
+    /// Edition named in the file name (`IMAX`, `Extended Edition`…), unless
+    /// `quality_extra` already says it.
+    pub edition: Option<String>,
     pub hdr: Option<String>,
     pub video: Option<String>,
     pub audio_codecs: Option<String>,
@@ -206,6 +212,26 @@ fn quality_extra_from(quality: Option<&str>, resolved_resolution: Option<&str>) 
     Some(extra)
 }
 
+/// The edition named in the file name (see `reborn_media::parse::movie_edition`),
+/// dropped when the catalog qualifiers already carry it so the title never
+/// says `IMAX IMAX`.
+fn edition_from(name: Option<&str>, quality_extra: Option<&str>) -> Option<String> {
+    let edition = reborn_media::parse::movie_edition(name?);
+    if edition.is_empty() {
+        return None;
+    }
+    let key = edition
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let already = quality_extra.is_some_and(|e| {
+        e.split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+            .any(|w| w.to_ascii_lowercase() == key)
+    });
+    (!already).then_some(edition)
+}
+
 fn resolution_label_from(
     info: Option<&reborn_protocol::FileMediaInfo>,
     quality: Option<&str>,
@@ -330,9 +356,11 @@ pub fn media_attrs_with_quality(
     });
     let resolution = resolution_label_from(info.as_ref(), quality, name);
     let quality_extra = quality_extra_from(quality, resolution.as_deref());
+    let edition = edition_from(name, quality_extra.as_deref());
     MediaAttrs {
         resolution,
         quality_extra,
+        edition,
         hdr: hdr_label_from(info.as_ref(), quality, name),
         video,
         audio_codecs,
@@ -614,6 +642,7 @@ impl Store {
                         episode: r.get(4)?,
                         resolution: media.resolution,
                         quality_extra: media.quality_extra,
+                        edition: media.edition,
                         audio: r.get(6)?,
                         size: r.get(7)?,
                         published_at: r.get(8)?,
