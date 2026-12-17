@@ -72,13 +72,14 @@ async fn main() {
         [command] if command == "import-nzb-worker-links" => external_nzb_command(None, true),
         [command, guid] if command == "external-nzb-status" => external_nzb_command(Some(guid), false),
         [command, catalog] if command == "import-meta" => import_meta_command(catalog),
+        [command, copy] if command == "split-copy" => split_copy_command(copy),
         [command, kind] if command == "reset-unavailable" => reset_unavailable_command(kind, false),
         [command, kind, apply] if command == "reset-unavailable" && apply == "--apply" => {
             reset_unavailable_command(kind, true)
         }
         [] => run_server().await,
         _ => Err("expected --version, healthcheck, enqueue-external-nzbs, import-nzb-worker-links, \
-                  external-nzb-status GUID, import-meta CATALOG.db, or reset-unavailable movie|series [--apply]"
+                  external-nzb-status GUID, import-meta CATALOG.db, split-copy COPY/coordinator.db, or reset-unavailable movie|series [--apply]"
             .into()),
     };
     if let Err(e) = result {
@@ -127,6 +128,32 @@ fn import_meta_command(catalog: &str) -> Result<(), String> {
         .import_catalog_meta(&catalog, api::now())
         .map_err(|e| e.to_string())?;
     print_json(&report)
+}
+
+/// `reborn-coordinator split-copy COPY/coordinator.db`: splits a copy of the
+/// single-file database into queue.db, catalog.db and history.db next to it,
+/// as the first start of the server would, and reports how long it took.
+/// To rehearse the split; it refuses the data directory of this coordinator.
+fn split_copy_command(copy: &str) -> Result<(), String> {
+    let copy = PathBuf::from(copy);
+    if !copy.is_file() {
+        return Err("database copy not found".into());
+    }
+    let canon = |p: &std::path::Path| p.canonicalize().ok();
+    if canon(&copy) == canon(&data_dir().join("coordinator.db")) {
+        return Err("that is the live database: split-copy only works on a copy".into());
+    }
+    let layout = store::split::Layout::beside(&copy);
+    for p in [&layout.queue, &layout.catalog, &layout.history] {
+        if p.exists() {
+            return Err(format!("{} already exists", p.display()));
+        }
+    }
+    let report = store::split::split_legacy(&layout, api::now()).map_err(|e| e.to_string())?;
+    print_json(&serde_json::json!({
+        "millis": report.millis as u64,
+        "tables": report.tables,
+    }))
 }
 
 /// `reborn-coordinator reset-unavailable movie|series [--apply]`: jobs whose
