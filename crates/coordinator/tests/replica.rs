@@ -596,6 +596,35 @@ async fn retries_only_missing_or_corrupt_segments_and_requeues_at_24_hours() {
     assert_eq!(assignment.job_id, job);
     assert_eq!(assignment.replica_generation, 1);
     assert!(!store.public_nzb_visible_at(&id, t + 86_400).unwrap());
+    let stats = store.replica_stats(t + 86_400).unwrap();
+    assert_eq!((stats.unavailable, stats.unavailable_replaced), (1, 0));
+
+    // The new upload of the same job turns the lost NZB into history.
+    let again = populate_file(&mock, "retry-again", "video.mkv", 3, 64, &[]);
+    let req = CompleteRequest {
+        assignment_id: assignment.assignment_id,
+        lease_token: assignment.lease_token,
+        nzb_xml: nzb_xml_for(vec![again]),
+        files: vec![CompletedFile {
+            original_name: "video.mkv".into(),
+            publish_name: "video.mkv".into(),
+            size: 3 * 64,
+            sha256: "b".repeat(64),
+            sample_hash: None,
+            original_path: vec![],
+            media_info: None,
+        }],
+        source_id: None,
+        bytes_downloaded: 3 * 64,
+        bytes_uploaded: 3 * 64,
+        verification: None,
+    };
+    let replacement = store
+        .complete(&worker, &req, dir.path(), t + 86_500)
+        .unwrap();
+    assert_ne!(replacement, id);
+    let stats = store.replica_stats(t + 86_500).unwrap();
+    assert_eq!((stats.unavailable, stats.unavailable_replaced), (1, 1));
 }
 
 #[tokio::test]

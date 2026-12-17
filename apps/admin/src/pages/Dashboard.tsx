@@ -121,7 +121,8 @@ export default function Dashboard({ go }: { go: (t: Tab) => void }) {
                   [t("home.replicaVerified"), h.replica.verified, "text-good"],
                   [t("home.replicaPending"), h.replica.pending, "text-info"],
                   [t("home.replicaIncomplete"), h.replica.incomplete, "text-warn"],
-                  [t("home.replicaUnavailable"), h.replica.unavailable, "text-bad"],
+                  [t("home.replicaUnavailable"), h.replica.unavailable - (h.replica.unavailable_replaced ?? 0), "text-bad"],
+                  [t("home.replicaReplaced"), h.replica.unavailable_replaced ?? 0, ""],
                   [t("home.replicaQueued"), h.replica.queued_tasks, ""],
                   [t("home.replicaLeased"), h.replica.leased_tasks, ""],
                 ].map(([label, count, tone]) => (

@@ -1116,6 +1116,18 @@ impl Store {
                     COALESCE(SUM(status = 'incomplete'), 0), COALESCE(SUM(status = 'unavailable'), 0)
              FROM replica_checks", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        // Unavailable NZBs whose job has since been uploaded again and is
+        // served by a complete or verified NZB: history, nothing left to do.
+        let unavailable_replaced = c.query_row(
+            "SELECT COUNT(*) FROM replica_checks r
+             JOIN nzbs n ON n.id = r.nzb_id
+             JOIN jobs j ON j.id = n.job_id
+             JOIN nzbs m ON m.id = j.nzb_id
+             WHERE r.status = 'unavailable' AND m.id != n.id
+               AND j.state IN ('completed', 'reused') AND m.state IN ('complete', 'verified')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
         let (queued, leased) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(checker IS NOT NULL AND available_at > ?1), 0)
              FROM replica_tasks WHERE available_at IS NOT NULL",
@@ -1127,6 +1139,7 @@ impl Store {
             pending,
             incomplete,
             unavailable,
+            unavailable_replaced,
             queued_tasks: queued - leased,
             leased_tasks: leased,
             gating: omicron_available(&c, now)?,
@@ -1172,7 +1185,11 @@ pub struct ReplicaStats {
     pub verified: i64,
     pub pending: i64,
     pub incomplete: i64,
+    /// Every NZB given up as unavailable, replaced or not.
     pub unavailable: i64,
+    /// Of `unavailable`, those whose job already has a new complete or
+    /// verified upload.
+    pub unavailable_replaced: i64,
     pub queued_tasks: i64,
     pub leased_tasks: i64,
     pub gating: bool,

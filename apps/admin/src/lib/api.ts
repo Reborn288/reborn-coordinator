@@ -274,6 +274,8 @@ export interface ReplicaStats {
   pending: number;
   incomplete: number;
   unavailable: number;
+  /** Of `unavailable`, those whose job already has a new good upload. */
+  unavailable_replaced?: number;
   queued_tasks: number;
   leased_tasks: number;
   gating: boolean;
