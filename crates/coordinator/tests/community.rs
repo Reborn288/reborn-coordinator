@@ -470,7 +470,7 @@ fn uploads_running_during_the_upgrade_get_no_fake_speed() {
     let w = worker(&s, "w");
     let a = claim(&s, &w, T0);
     // what an older coordinator left behind: a heartbeat, no counter
-    rusqlite::Connection::open(&path)
+    reborn_coordinator::store::split::connect(&path)
         .unwrap()
         .execute(
             "UPDATE assignments SET last_heartbeat = ?1, hb_bytes_uploaded = NULL",
@@ -511,7 +511,7 @@ fn uploads_running_during_the_upgrade_get_no_fake_speed() {
         10,
         T0 + 95,
     );
-    rusqlite::Connection::open(&path)
+    reborn_coordinator::store::split::connect(&path)
         .unwrap()
         .execute("UPDATE jobs SET title = NULL", [])
         .unwrap();

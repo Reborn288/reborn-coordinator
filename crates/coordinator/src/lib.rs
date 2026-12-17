@@ -61,6 +61,35 @@ pub fn spawn_maintenance(store: store::Store) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Right after start, repairs what an interrupted write across the
+/// database files may have left (see `store::Store::reconcile`) and deletes
+/// the files of the NZBs it removed.
+pub fn spawn_reconcile(
+    store: store::Store,
+    nzb_dir: std::path::PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let now = api::now();
+        match store.run(move |s| s.reconcile(now)).await {
+            Ok(r) => {
+                if r != store::split::Reconciled::default() {
+                    tracing::warn!(
+                        orphan_nzbs = r.orphan_nzbs.len(),
+                        lost_jobs = ?r.lost_jobs,
+                        lost_receipts = r.lost_receipts,
+                        "reconcile: repaired an interrupted write"
+                    );
+                }
+                for nzb in r.orphan_nzbs {
+                    let _ =
+                        tokio::fs::remove_file(nzb_dir.join(nzb_storage::file_name(&nzb))).await;
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "reconcile failed"),
+        }
+    })
+}
+
 /// Rows per retention step: small enough that a step on a spinning disk
 /// holds the writer for a fraction of a second.
 pub const PRUNE_WINDOW: i64 = 2000;

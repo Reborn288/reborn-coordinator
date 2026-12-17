@@ -13,12 +13,14 @@
 use crate::media::{self, Kind, MediaMeta, Problem};
 use reborn_core::ids::random_token;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use rusqlite_migration::{M, Migrations};
 use serde::Serialize;
 use sha2::Digest;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+/// Schema history of the single-file database (`coordinator.db`) up to
+/// 0.1.51. Frozen: the split files are built from its last version, and
+/// later changes go to [`split::UPGRADES`].
 pub const MIGRATIONS: &[&str] = &[
     r#"
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -849,6 +851,7 @@ mod replica;
 mod replica_tasks;
 mod retention;
 mod rounds;
+pub mod split;
 mod spools;
 mod tmdb;
 mod upload_speed;
@@ -1339,10 +1342,10 @@ struct Readers {
     next: std::sync::atomic::AtomicUsize,
 }
 
-/// Per-connection settings shared by the writer and the readers: a bounded
-/// WAL (when SQLite's own automatic checkpoint lets it start over, the file
-/// is truncated back to this size instead of staying at its peak), memory-mapped reads, a larger page cache and
-/// in-memory temporary b-trees for sorts.
+/// Per-connection settings: a bounded WAL (when SQLite's own automatic
+/// checkpoint lets it start over, the file is truncated back to this size
+/// instead of staying at its peak) and memory-mapped reads.
+///
 /// Per-connection settings. Only the writer gets a large page cache: each
 /// reader's would be memory taken from the operating system's file cache,
 /// which all connections share (with 64 MB per connection, 0.1.51 grew past
@@ -1350,10 +1353,21 @@ struct Readers {
 /// tables spill to a file instead of growing in memory.
 fn tune(conn: &Connection, writer: bool) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
-    conn.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
-    let cache_mb = if writer { 32 } else { 8 };
-    conn.pragma_update(None, "cache_size", -cache_mb * 1024)?;
+    // (schema, cache MB for the writer, for a reader, mmap MB): the catalog
+    // is the one searched the most, the history is mostly appended to.
+    for (schema, writer_mb, reader_mb, mmap_mb) in
+        [("main", 32, 8, 128), ("cat", 32, 8, 256), ("hist", 4, 1, 0)]
+    {
+        let cache_mb = if writer { writer_mb } else { reader_mb };
+        conn.execute_batch(&format!(
+            "PRAGMA {schema}.journal_size_limit = {};
+             PRAGMA {schema}.cache_size = -{};
+             PRAGMA {schema}.mmap_size = {};",
+            64 * 1024 * 1024,
+            cache_mb * 1024,
+            mmap_mb * 1024 * 1024
+        ))?;
+    }
     Ok(())
 }
 
@@ -1503,6 +1517,10 @@ fn kind_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Kind>> {
 }
 
 impl Store {
+    /// Opens the store whose single-file database is (or was) at `path`:
+    /// `queue.db`, `catalog.db` and `history.db` in the same directory (see
+    /// [`split`]). An existing `coordinator.db` there is split into them on
+    /// the first open and left as it was.
     pub fn open(path: &Path, settings: QueueSettings) -> Result<Self, StoreError> {
         Self::open_with_readers(path, settings, DEFAULT_READERS)
     }
@@ -1514,10 +1532,19 @@ impl Store {
         settings: QueueSettings,
         readers: usize,
     ) -> Result<Self, StoreError> {
-        let mut store = Self::init(Connection::open(path)?, settings)?;
+        let layout = split::Layout::beside(path);
+        if let split::Start::Split = split::start(&layout)? {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            tracing::info!(legacy = %layout.legacy.display(), "splitting the database into queue, catalog and history");
+            let report = split::split_legacy(&layout, now)?;
+            tracing::info!(millis = report.millis as u64, tables = ?report.tables, "database split");
+        }
+        let mut store = Self::init(split::open_attached(&layout)?, settings)?;
         let mut conns = Vec::with_capacity(readers);
         for _ in 0..readers {
-            let c = Connection::open(path)?;
+            let c = split::open_attached(&layout)?;
             tune(&c, false)?;
             // Belt and braces: a statement on a reader can never write.
             c.pragma_update(None, "query_only", "ON")?;
@@ -1531,15 +1558,19 @@ impl Store {
     }
 
     pub fn open_in_memory(settings: QueueSettings) -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory()?, settings)
+        Self::init(split::open_in_memory()?, settings)
     }
 
-    fn init(mut conn: Connection, settings: QueueSettings) -> Result<Self, StoreError> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    fn init(conn: Connection, settings: QueueSettings) -> Result<Self, StoreError> {
+        for schema in ["main", "cat", "hist"] {
+            conn.query_row(&format!("PRAGMA {schema}.journal_mode = WAL"), [], |_| {
+                Ok(())
+            })?;
+            conn.execute_batch(&format!("PRAGMA {schema}.synchronous = NORMAL"))?;
+        }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         tune(&conn, true)?;
-        Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect()).to_latest(&mut conn)?;
+        split::ensure_schema(&conn)?;
         // No ANALYZE here: on a cold spinning disk it read sample pages of
         // every index for minutes before the coordinator could listen (the
         // 0.1.50 start, rolled back). Planner statistics are a separate,
@@ -2380,6 +2411,11 @@ impl Store {
             [id],
         )?;
         tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id = ?1", [id])?;
+        // history.db: no cascade across files
+        tx.execute(
+            "DELETE FROM job_unavailable_reports WHERE job_id = ?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
         Self::event(tx, now, Some(id), None, "deleted", None);
         Ok(())
@@ -2458,6 +2494,11 @@ impl Store {
                 )?;
                 tx.execute(
                     "UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
+                // history.db: no cascade across files
+                tx.execute(
+                    "DELETE FROM job_unavailable_reports WHERE job_id IN (SELECT id FROM bulk_ids)",
                     [],
                 )?;
                 tx.execute(&format!("DELETE FROM jobs WHERE {IN_BULK}"), [])?
@@ -4246,6 +4287,23 @@ impl Store {
         Ok(id)
     }
 
+    /// What referenced an NZB from the queue and history files, which
+    /// SQLite cannot cascade across files: its replica checking (rounds,
+    /// shards and tasks go with `replica_checks`), its reports, the receipt
+    /// of a manual upload, and the external fetch that produced it (kept,
+    /// unlinked).
+    fn delete_nzb_dependants(tx: &Connection, nzb_id: &str) -> Result<(), StoreError> {
+        tx.execute("DELETE FROM replica_reports WHERE nzb_id = ?1", [nzb_id])?;
+        tx.execute("DELETE FROM replica_checks WHERE nzb_id = ?1", [nzb_id])?;
+        tx.execute("DELETE FROM nzb_replicas WHERE nzb_id = ?1", [nzb_id])?;
+        tx.execute("DELETE FROM local_publications WHERE nzb_id = ?1", [nzb_id])?;
+        tx.execute(
+            "UPDATE external_nzb_jobs SET nzb_id = NULL WHERE nzb_id = ?1",
+            [nzb_id],
+        )?;
+        Ok(())
+    }
+
     /// Removes a catalog entry (e.g. a bad upload). When it was the last entry
     /// of its NZB, the NZB record goes too and the jobs that pointed to it are
     /// marked failed so they can be retried. Returns the id of the removed NZB,
@@ -4274,6 +4332,7 @@ impl Store {
                  WHERE nzb_id = ?1 AND state IN ('completed','reused')",
                 params![nzb_id, now],
             )?;
+            Self::delete_nzb_dependants(&tx, &nzb_id)?;
             tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb_id])?;
             Some(nzb_id)
         } else {

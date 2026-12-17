@@ -72,7 +72,7 @@ fn retention_keeps_open_work_and_recent_history() {
     let s = Store::open(&db, settings()).unwrap();
     // Events are appended in time order: old ones first.
     {
-        let side = Connection::open(&db).unwrap();
+        let side = reborn_coordinator::store::split::connect(&db).unwrap();
         for i in 0..10 {
             side.execute(
                 "INSERT INTO events (at, kind) VALUES (?1, 'old')",
@@ -108,7 +108,7 @@ fn retention_keeps_open_work_and_recent_history() {
     let open = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
     assert_ne!(done.job_id, open.job_id);
 
-    let side = Connection::open(&db).unwrap();
+    let side = reborn_coordinator::store::split::connect(&db).unwrap();
     let old = T0 - 40 * DAY;
     // A closed lease of the finished job and one of the open job, both old.
     side.execute(
@@ -217,7 +217,7 @@ async fn a_pass_deletes_at_most_its_limit() {
     let db = dir.path().join("coordinator.db");
     let s = Store::open(&db, settings()).unwrap();
     let now = reborn_coordinator::api::now();
-    let side = Connection::open(&db).unwrap();
+    let side = reborn_coordinator::store::split::connect(&db).unwrap();
     for i in 0..10 {
         side.execute(
             "INSERT INTO events (at, kind) VALUES (?1, 'old')",

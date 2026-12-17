@@ -293,7 +293,7 @@ fn claim_resumes_the_workers_active_assignment() {
 
     // Attempts unchanged on the job row, and a "resumed" event was recorded.
     assert_eq!(s.job(&resumed.job_id).unwrap().attempts, 1);
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let conn = reborn_coordinator::store::split::connect(&db_path).unwrap();
     let resumed_events: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'resumed'",
@@ -888,7 +888,7 @@ fn binary_dedup_two_phase_reuses_different_origin_link() {
     assert_eq!(j2.state, "reused");
     assert_eq!(j2.nzb_id.as_deref(), Some(nzb1.as_str()));
     // TMDB mismatch was logged as informational without blocking dedup.
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let conn = reborn_coordinator::store::split::connect(&db_path).unwrap();
     let mismatch_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'reused_tmdb_mismatch'",
@@ -1002,7 +1002,7 @@ fn binary_dedup_multifile_and_unavailable_nzb() {
     );
 
     // Mark nzb1 unavailable: job 3 must NOT match it.
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let conn = reborn_coordinator::store::split::connect(&db_path).unwrap();
     conn.execute(
         "UPDATE nzbs SET state = 'unavailable' WHERE id = ?1",
         [&nzb1],
@@ -1508,7 +1508,7 @@ fn migration_drops_segment_lists_of_closed_replica_rounds() {
         }
     }
     drop(Store::open(&db, settings()).unwrap());
-    let conn = rusqlite::Connection::open(&db).unwrap();
+    let conn = reborn_coordinator::store::split::connect(&db).unwrap();
     let count = |sql: &str, nzb: &str| -> i64 { conn.query_row(sql, [nzb], |r| r.get(0)).unwrap() };
     let shards = "SELECT COUNT(*) FROM replica_shards WHERE nzb_id = ?1";
     let tasks = "SELECT COUNT(*) FROM replica_tasks t JOIN replica_shards s ON s.id = t.shard_id

@@ -633,7 +633,7 @@ async fn closed_rounds_drop_their_segment_lists_and_the_next_round_rebuilds_them
     let db = dir.path().join("c.db");
     let store = Store::open(&db, Default::default()).unwrap();
     let shards = || -> i64 {
-        rusqlite::Connection::open(&db)
+        reborn_coordinator::store::split::connect(&db)
             .unwrap()
             .query_row("SELECT COUNT(*) FROM replica_shards", [], |r| r.get(0))
             .unwrap()
