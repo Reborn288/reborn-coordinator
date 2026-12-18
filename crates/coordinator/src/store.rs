@@ -845,12 +845,14 @@ mod api_keys;
 mod catalog_titles;
 mod content_meta;
 mod external_nzb;
+mod media_json;
 mod public_catalog;
 mod public_lists;
 mod replica;
 mod replica_tasks;
 mod retention;
 mod rounds;
+mod slim;
 pub mod split;
 mod spools;
 mod tmdb;
@@ -1495,9 +1497,7 @@ pub(crate) fn catalog_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogRow>
         quality: r.get(15)?,
         audio: r.get(16)?,
         normalized_name: r.get(17)?,
-        media_info: media_info_json
-            .as_deref()
-            .and_then(|j| serde_json::from_str(j).ok()),
+        media_info: media_info_json.as_deref().and_then(media_json::parse),
         duration_secs: r.get(19)?,
         match_source: r.get(20)?,
         match_status: r
@@ -3766,9 +3766,7 @@ impl Store {
                 .filter(|a| !a.is_empty());
             for f in &req.manifest.files {
                 let safe_media = f.media_info.as_ref().map(sanitize_media_info);
-                let media_json = safe_media
-                    .as_ref()
-                    .and_then(|m| serde_json::to_string(m).ok());
+                let media_json = safe_media.as_ref().and_then(media_json::to_json);
                 let duration_secs = safe_media
                     .as_ref()
                     .and_then(|m| m.duration_secs)
@@ -3925,9 +3923,7 @@ impl Store {
                     .take(8)
                     .map(|p| clip_str(p, 256))
                     .collect();
-                let media_json = safe_media
-                    .as_ref()
-                    .and_then(|m| serde_json::to_string(m).ok());
+                let media_json = safe_media.as_ref().and_then(media_json::to_json);
                 let path_json = (!safe_path.is_empty())
                     .then(|| serde_json::to_string(&safe_path).ok())
                     .flatten();
@@ -4313,6 +4309,12 @@ impl Store {
             )
             .optional()?
             .ok_or(StoreError::NotFound)?;
+        // The audit trail is in history.db, out of reach of the foreign key
+        // that used to clear it.
+        tx.execute(
+            "UPDATE catalog_events SET catalog_file_id = NULL WHERE catalog_file_id = ?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM catalog_files WHERE id = ?1", [id])?;
         let left: i64 = tx.query_row(
             "SELECT COUNT(*) FROM catalog_files WHERE nzb_id = ?1",
@@ -4380,12 +4382,22 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<CatalogEventRow>, StoreError> {
         let c = self.read();
-        let mut st = c.prepare(
+        // While the old audit table is still being moved to history.db (see
+        // `slim`), events live in both.
+        let from = if slim::old_events_left(&c)? {
+            format!(
+                "(SELECT {cols} FROM catalog_events UNION SELECT {cols} FROM cat.catalog_events_old)",
+                cols = slim::EVENT_COLUMNS
+            )
+        } else {
+            "catalog_events".to_string()
+        };
+        let mut st = c.prepare(&format!(
             "SELECT id, catalog_file_id, nzb_id, event_type, original_name, normalized_name, match_source, detail, created_at
-             FROM catalog_events
+             FROM {from}
              WHERE (?1 IS NULL OR catalog_file_id = ?1)
-             ORDER BY id DESC LIMIT ?2",
-        )?;
+             ORDER BY id DESC LIMIT ?2"
+        ))?;
         let rows = st.query_map(params![catalog_file_id, limit.clamp(1, 500)], |r| {
             Ok(CatalogEventRow {
                 id: r.get(0)?,

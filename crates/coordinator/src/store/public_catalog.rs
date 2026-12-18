@@ -325,8 +325,7 @@ pub fn resolution_label(
     quality: Option<&str>,
     name: Option<&str>,
 ) -> Option<String> {
-    let info = media_info_json
-        .and_then(|j| serde_json::from_str::<reborn_protocol::FileMediaInfo>(j).ok());
+    let info = media_info_json.and_then(super::media_json::parse);
     resolution_label_from(info.as_ref(), quality, name)
 }
 
@@ -355,8 +354,7 @@ pub fn media_attrs_with_quality(
     quality: Option<&str>,
     name: Option<&str>,
 ) -> MediaAttrs {
-    let info = media_info_json
-        .and_then(|j| serde_json::from_str::<reborn_protocol::FileMediaInfo>(j).ok());
+    let info = media_info_json.and_then(super::media_json::parse);
     let lower = name.unwrap_or("").to_ascii_lowercase();
     let tokens: Vec<&str> = lower
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '-'))
@@ -577,8 +575,7 @@ pub fn hdr_label_with_quality(
     quality: Option<&str>,
     name: Option<&str>,
 ) -> Option<String> {
-    let info = media_info_json
-        .and_then(|j| serde_json::from_str::<reborn_protocol::FileMediaInfo>(j).ok());
+    let info = media_info_json.and_then(super::media_json::parse);
     hdr_label_from(info.as_ref(), quality, name)
 }
 

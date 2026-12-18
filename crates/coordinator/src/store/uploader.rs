@@ -3,7 +3,7 @@
 use super::{Store, StoreError, media_attrs_with_quality, spools::omicron_available};
 use reborn_protocol::{
     CatalogIdentity, CatalogVersion, CatalogVersions, CatalogVersionsRequest,
-    CatalogVersionsResponse, FileMediaInfo, LocalMediaKind, LocalPublicationStatusRequest,
+    CatalogVersionsResponse, LocalMediaKind, LocalPublicationStatusRequest,
     LocalPublicationStatusResponse, MAX_CATALOG_QUERIES, MAX_PUBLICATION_STATUS_IDS,
     PublicationReview, PublicationReviewEntry,
 };
@@ -200,7 +200,7 @@ fn versions(
                 );
                 let media_info = media_json
                     .as_deref()
-                    .and_then(|value| serde_json::from_str::<FileMediaInfo>(value).ok())
+                    .and_then(super::media_json::parse)
                     .map(|mut info| {
                         info.container_title.clear();
                         info

@@ -174,6 +174,21 @@ que tenía, que el script de instalación apunta en
 en cada uno pero no entre ellos. Al arrancar, el coordinador repara lo que un
 corte pudo dejar a medias en los últimos dos días (`reconcile` en el log).
 
+**Catálogo más ligero (0.1.55).** Unos minutos después de arrancar, el
+coordinador adelgaza `catalog.db` en segundo plano, por tandas de 2000 filas
+con pausas, sin parar el servicio:
+
+- el historial de identificación (`catalog_events`) pasa a `history.db`. Al
+  arrancar solo se renombra la tabla vieja a `catalog_events_old` y se crea la
+  nueva, así que los eventos nuevos van ya a `history.db`. Mientras dura el
+  traslado, el panel lee las dos;
+- la ficha técnica de cada fichero (`media_info_json`) se guarda sin campos
+  vacíos. Se lee igual que antes.
+
+El log dice cuándo termina cada parte («slim: …»). El espacio liberado se
+reutiliza, pero el fichero no encoge hasta que se compacta (`VACUUM`), que es
+un paso aparte y planificado.
+
 ## Recuperación tras reinicios
 
 Las asignaciones activas siguen en la base de datos; los workers renuevan sus

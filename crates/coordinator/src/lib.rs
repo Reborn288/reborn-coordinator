@@ -61,6 +61,56 @@ pub fn spawn_maintenance(store: store::Store) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Rows per slimming step (see `store::slim`).
+pub const SLIM_STEP: i64 = 2000;
+
+/// Slims `catalog.db` in the background, a few minutes after start: moves
+/// its old audit trail to `history.db`, then rewrites technical sheets
+/// written in full. Small steps with pauses, so claims and heartbeats get
+/// the writer; does nothing once both are done.
+pub fn spawn_slim(store: store::Store) -> tokio::task::JoinHandle<()> {
+    const FIRST: Duration = Duration::from_secs(300);
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST).await;
+        slim_catalog(&store, SLIM_STEP, Duration::from_millis(300)).await;
+    })
+}
+
+/// Runs both slimming jobs to the end. Returns (events moved, sheets seen).
+pub async fn slim_catalog(store: &store::Store, step: i64, pause: Duration) -> (usize, usize) {
+    let mut moved = 0;
+    loop {
+        match store.run(move |s| s.move_catalog_events_step(step)).await {
+            Ok(Some(n)) => moved += n,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "slim: moving catalog events failed");
+                return (moved, 0);
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+    if moved > 0 {
+        tracing::info!(moved, "slim: catalog events moved to history.db");
+    }
+    let mut seen = 0;
+    loop {
+        match store.run(move |s| s.compact_media_info_step(step)).await {
+            Ok(Some(n)) => seen += n,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "slim: compacting technical sheets failed");
+                return (moved, seen);
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+    if seen > 0 {
+        tracing::info!(seen, "slim: technical sheets compacted");
+    }
+    (moved, seen)
+}
+
 /// Right after start, repairs what an interrupted write across the
 /// database files may have left (see `store::Store::reconcile`) and deletes
 /// the files of the NZBs it removed.

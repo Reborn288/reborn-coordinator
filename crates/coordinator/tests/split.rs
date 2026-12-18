@@ -150,9 +150,13 @@ fn the_legacy_file_is_split_by_copy_and_left_untouched() {
             &format!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{t}'"),
         ) == 1
     };
-    for t in CATALOG_TABLES {
+    for t in CATALOG_TABLES.iter().filter(|t| **t != "catalog_events") {
         assert!(has(&cat, t) && !has(&q, t) && !has(&hist, t), "{t}");
     }
+    // the audit trail moves on to history.db right after the split (see
+    // tests/slim.rs): its old rows wait in catalog.db to be moved over
+    assert!(has(&hist, "catalog_events") && !has(&cat, "catalog_events"));
+    assert!(has(&cat, "catalog_events_old"));
     for t in HISTORY_TABLES {
         assert!(has(&hist, t) && !has(&q, t) && !has(&cat, t), "{t}");
     }

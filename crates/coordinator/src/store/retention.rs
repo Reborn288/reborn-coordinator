@@ -14,7 +14,7 @@
 //! * `replica_reports`: the current round of every NZB (the panel's replica
 //!   summary and replay checks read it) and anything from the last 30 days.
 //!
-//! `catalog_events` (the catalog's own audit trail) is kept.
+//! `catalog_events` (the catalog's own audit trail, in history.db) is kept.
 
 use super::{Store, StoreError};
 use rusqlite::params;

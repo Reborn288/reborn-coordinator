@@ -60,7 +60,33 @@ const LAYOUT_VERSION: i64 = 1;
 /// one of `main`, `cat` or `hist` and the SQL naming its tables with that
 /// prefix. Append only. [`super::MIGRATIONS`] is frozen at the last
 /// single-file version: the split files are built from it.
-pub const UPGRADES: &[(&str, &str)] = &[];
+pub const UPGRADES: &[(&str, &str)] = &[
+    // 1. The catalog's audit trail moves to history.db (see `slim`): the old
+    //    table is renamed here and moved over in the background; new events
+    //    go to the new one, whose ids continue after the old ones.
+    (
+        "cat",
+        "ALTER TABLE cat.catalog_events RENAME TO catalog_events_old;",
+    ),
+    (
+        "hist",
+        "CREATE TABLE hist.catalog_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            catalog_file_id INTEGER,
+            nzb_id TEXT,
+            event_type TEXT NOT NULL,
+            original_name TEXT,
+            normalized_name TEXT,
+            match_source TEXT,
+            detail TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX hist.catalog_events_file ON catalog_events(catalog_file_id);
+        CREATE INDEX hist.catalog_events_nzb ON catalog_events(nzb_id);
+        INSERT INTO hist.sqlite_sequence (name, seq)
+            SELECT 'catalog_events', COALESCE(MAX(id), 0) FROM cat.catalog_events_old;",
+    ),
+];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {
     UPGRADES
@@ -707,6 +733,11 @@ impl super::Store {
             v
         };
         for nzb in recent {
+            tx.execute(
+                "UPDATE catalog_events SET catalog_file_id = NULL
+                 WHERE catalog_file_id IN (SELECT id FROM catalog_files WHERE nzb_id = ?1)",
+                [&nzb],
+            )?;
             tx.execute("DELETE FROM catalog_files WHERE nzb_id = ?1", [&nzb])?;
             tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb])?;
             out.orphan_nzbs.push(nzb);
