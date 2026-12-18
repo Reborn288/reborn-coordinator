@@ -2181,3 +2181,59 @@ fn titles_tmdb_does_not_know_go_last() {
         ]
     );
 }
+
+/// The debrid adverts already published are removed from the catalog in
+/// small steps and their jobs go back to the queue; real files stay.
+#[tokio::test]
+async fn advert_purge_removes_adverts_and_requeues_their_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let nzb_dir = dir.path().join("nzb");
+    let s = Store::open(&dir.path().join("c.db"), settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/ad\nhttps://hoster.example/real",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w");
+    let advert = reborn_protocol::FileMediaInfo {
+        width: 640,
+        height: 320,
+        video_codec: "h264".into(),
+        duration_secs: Some(10),
+        container_ext: "mp4".into(),
+        ..Default::default()
+    };
+    let mut ad_job = None;
+    for (i, media) in [Some(advert), None].into_iter().enumerate() {
+        let a = s.claim(&w, T0 + i as i64).unwrap().unwrap().assignment;
+        let mut req = complete_req(&a, &format!("{i}").repeat(64));
+        req.files[0].size = 6_394_281_517;
+        req.files[0].media_info = media.clone();
+        s.complete(&w, &req, &nzb_dir, T0 + 10 + i as i64).unwrap();
+        if media.is_some() {
+            ad_job = Some(a.job_id.clone());
+        }
+    }
+    let ad_job = ad_job.unwrap();
+    assert_eq!(s.catalog(None, None, 10).unwrap().len(), 2);
+    assert_eq!(std::fs::read_dir(&nzb_dir).unwrap().count(), 2);
+
+    let (checked, removed, requeued) =
+        reborn_coordinator::purge_adverts(&s, &nzb_dir, 1, std::time::Duration::from_millis(1))
+            .await;
+    assert_eq!((checked, removed, requeued), (2, 1, 1));
+    let cat = s.catalog(None, None, 10).unwrap();
+    assert_eq!(cat.len(), 1, "the real file stays");
+    assert_eq!(
+        std::fs::read_dir(&nzb_dir).unwrap().count(),
+        1,
+        "advert NZB deleted"
+    );
+    let jobs = s.list_jobs(None, None, 10, 0).unwrap();
+    let job = jobs.iter().find(|j| j.id == ad_job).unwrap();
+    assert_eq!(job.state, "pending", "{job:?}");
+    assert!(job.nzb_id.is_none());
+    // Runs once: a later start does nothing.
+    assert!(s.advert_purge_step(10, T0 + 100).unwrap().is_none());
+}

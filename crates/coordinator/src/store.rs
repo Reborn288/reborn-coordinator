@@ -841,6 +841,7 @@ CREATE INDEX catalog_imdb ON catalog_files(imdb_id) WHERE imdb_id IS NOT NULL;
     "CREATE INDEX local_publications_nzb ON local_publications(nzb_id);",
 ];
 
+mod advert_purge;
 mod api_keys;
 mod catalog_search;
 mod catalog_titles;
@@ -4302,6 +4303,17 @@ impl Store {
     pub fn delete_catalog(&self, id: i64, now: i64) -> Result<Option<String>, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
+        let removed = Self::delete_catalog_tx(&tx, id, now)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// [`Store::delete_catalog`] inside the caller's transaction.
+    fn delete_catalog_tx(
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        now: i64,
+    ) -> Result<Option<String>, StoreError> {
         let (nzb_id, name): (String, String) = tx
             .query_row(
                 "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
@@ -4329,14 +4341,13 @@ impl Store {
                  WHERE nzb_id = ?1 AND state IN ('completed','reused')",
                 params![nzb_id, now],
             )?;
-            Self::delete_nzb_dependants(&tx, &nzb_id)?;
+            Self::delete_nzb_dependants(tx, &nzb_id)?;
             tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb_id])?;
             Some(nzb_id)
         } else {
             None
         };
-        Self::event(&tx, now, None, None, "catalog_deleted", Some(&name));
-        tx.commit()?;
+        Self::event(tx, now, None, None, "catalog_deleted", Some(&name));
         Ok(removed)
     }
 

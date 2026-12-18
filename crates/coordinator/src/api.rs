@@ -601,6 +601,24 @@ async fn complete(
         return Err(bad("NZB too large"));
     }
     let n = now();
+    // A debrid advert posted by an older worker: not published, and counted
+    // as this account reporting the link down, so other accounts re-check it
+    // and it is given up once enough of them agree. The worker gets a normal
+    // answer and treats the result as delivered.
+    if let Some(why) = crate::advert::advert_in(&r.files) {
+        tracing::warn!(worker = %id, "{why}");
+        let fail = proto::FailRequest {
+            assignment_id: r.assignment_id.clone(),
+            lease_token: r.lease_token.clone(),
+            error: why.clone(),
+            retryable: true,
+            retry_after_secs: Some(crate::store::UNAVAILABLE_RECHECK_SECS),
+            source_account: None,
+            release: false,
+        };
+        st.store.run(move |s| s.fail(&id, &fail, n)).await?;
+        return Ok(Json(serde_json::json!({ "nzb_id": null, "rejected": why })));
+    }
     let dir = st.cfg.nzb_dir.clone();
     let backup = (
         r.files

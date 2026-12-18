@@ -8,7 +8,8 @@
 //! * `REBORN_LEASE_SECS`, `REBORN_MAX_ATTEMPTS` — queue tuning
 
 use reborn_coordinator::{
-    api, serve, spawn_maintenance, spawn_reaper, spawn_reconcile, spawn_slim, store,
+    api, serve, spawn_advert_purge, spawn_maintenance, spawn_reaper, spawn_reconcile, spawn_slim,
+    store,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -300,6 +301,7 @@ async fn run() -> Result<(), String> {
     spawn_reconcile(st.clone(), data.join("nzb"));
     spawn_maintenance(st.clone());
     spawn_slim(st.clone());
+    spawn_advert_purge(st.clone(), data.join("nzb"));
     spawn_reaper(st, Duration::from_secs(15));
     let bind = std::env::var("REBORN_COORD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind)

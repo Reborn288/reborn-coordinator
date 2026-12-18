@@ -810,3 +810,91 @@ async fn min_worker_version_blocks_outdated_workers() {
     assert!(unblocked["assignment"].is_object());
     assert_eq!(unblocked["update_required"], false);
 }
+
+/// An older worker reporting the debrid advert as a finished upload: nothing
+/// is published, the worker gets a normal answer, and the job goes back to
+/// the queue as a link this account reported down.
+#[tokio::test]
+async fn debrid_advert_is_not_published() {
+    let s = start().await;
+    let c = client();
+    let (session, csrf) = login(&c, &s.base).await;
+    let admin = |p: &str| {
+        c.post(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+            .header("x-csrf-token", &csrf)
+    };
+    admin("/jobs/import")
+        .json(&json!({"kind": "movie", "text": "tmdb,enlace,prioridad,calidad,audio\n1366,https://hoster.example/rocky,0,1080p,spa"}))
+        .send()
+        .await
+        .unwrap();
+    let enr: Value = admin("/enrollment-tokens")
+        .json(&json!({"label": "w"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let w: Value = c
+        .post(format!("{}/api/v1/worker/register", s.base))
+        .json(&json!({"protocol_version": 1, "enrollment_token": enr["enrollment_token"], "worker_name": "w", "platform": "test", "app_version": "0"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = w["worker_token"].as_str().unwrap().to_string();
+    let claim: Value = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = &claim["assignment"];
+    let xml = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;r.mkv&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">ad@x</segment></segments></file></nzb>"#;
+    let r = c
+        .post(format!("{}/api/v1/worker/complete", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": a["lease_token"], "nzb_xml": xml,
+            "files": [{"original_name": "Rocky (1976).mkv", "publish_name": "r.mkv", "size": 6394281517u64, "sha256": "e".repeat(64),
+                "media_info": {"width": 640, "height": 320, "video_codec": "h264", "audio": [{"codec": "AAC", "channels": 2, "language": ""}],
+                    "duration_secs": 10, "container_ext": "mp4"}}],
+            "source_id": null, "bytes_downloaded": 10, "bytes_uploaded": 12}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "older workers must take it as delivered");
+    let done: Value = r.json().await.unwrap();
+    assert!(done["nzb_id"].is_null());
+    assert!(
+        done["rejected"]
+            .as_str()
+            .unwrap()
+            .starts_with("ALLDEBRID_AD")
+    );
+
+    let get = |p: &str| {
+        c.get(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+    };
+    let cat: Value = get("/catalog").send().await.unwrap().json().await.unwrap();
+    assert!(cat["files"].as_array().unwrap().is_empty(), "{cat}");
+    let jobs: Value = get("/jobs").send().await.unwrap().json().await.unwrap();
+    let job = &jobs["jobs"][0];
+    assert_eq!(job["state"], "retrying", "{job}");
+    assert!(job["nzb_id"].is_null());
+    assert!(
+        job["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with("ALLDEBRID_AD"),
+        "{job}"
+    );
+}

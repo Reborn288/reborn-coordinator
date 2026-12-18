@@ -3,6 +3,7 @@
 //! receives worker credentials.
 
 pub mod admin_ui;
+pub mod advert;
 pub mod api;
 pub mod external_nzb;
 pub mod identify;
@@ -92,6 +93,62 @@ pub fn spawn_slim(store: store::Store) -> tokio::task::JoinHandle<()> {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     })
+}
+
+/// Removes the debrid adverts already in the catalog and requeues their
+/// jobs (see `store::advert_purge`), a few minutes after start, in small
+/// steps with pauses so claims and heartbeats get the writer. Runs once:
+/// later starts find the walk done.
+pub fn spawn_advert_purge(
+    store: store::Store,
+    nzb_dir: std::path::PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    const FIRST: Duration = Duration::from_secs(240);
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST).await;
+        purge_adverts(&store, &nzb_dir, SLIM_STEP, Duration::from_millis(300)).await;
+    })
+}
+
+/// Runs the advert purge to the end. Returns (checked, removed, requeued).
+pub async fn purge_adverts(
+    store: &store::Store,
+    nzb_dir: &std::path::Path,
+    step: i64,
+    pause: Duration,
+) -> (usize, usize, usize) {
+    let (mut checked, mut removed, mut requeued) = (0, 0, 0);
+    loop {
+        let now = api::now();
+        match store.run(move |s| s.advert_purge_step(step, now)).await {
+            Ok(Some(st)) => {
+                checked += st.checked;
+                removed += st.removed.len();
+                requeued += st.requeued.len();
+                if !st.removed.is_empty() {
+                    tracing::warn!(
+                        removed = st.removed.len(),
+                        requeued = st.requeued.len(),
+                        "advert purge: removed debrid adverts from the catalog"
+                    );
+                }
+                for nzb in st.removed_nzbs {
+                    let _ =
+                        tokio::fs::remove_file(nzb_dir.join(nzb_storage::file_name(&nzb))).await;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "advert purge step failed");
+                return (checked, removed, requeued);
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+    if checked > 0 {
+        tracing::info!(checked, removed, requeued, "advert purge done");
+    }
+    (checked, removed, requeued)
 }
 
 /// Runs both slimming jobs to the end. Returns (events moved, sheets seen).
