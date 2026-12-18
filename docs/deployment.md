@@ -125,7 +125,7 @@ de la base de datos (una migración nueva no se deshace con el binario viejo).
 
 ## Base de datos en tres ficheros
 
-Desde la release que sigue a la 0.1.51 el coordinador guarda sus datos en tres
+Desde la release que sigue a la 0.1.53 el coordinador guarda sus datos en tres
 ficheros SQLite en `REBORN_COORD_DATA`:
 
 | Fichero | Contenido |
@@ -165,8 +165,10 @@ Funcionan con las dos disposiciones:
 **Volver atrás más tarde** pierde lo que pasó desde la separación (`coordinator.db`
 se quedó como estaba en ese momento). Si aun así hace falta: para el servicio,
 reinstala `reborn-coordinator.prev`, aparta `queue.db`, `catalog.db` e
-`history.db` (con sus `-wal`/`-shm`) y ejecuta
-`sqlite3 coordinator.db "PRAGMA user_version = 28"`.
+`history.db` (con sus `-wal`/`-shm`) y devuelve a `coordinator.db` la versión
+que tenía, que el script de instalación apunta en
+`coordinator.db.version-before-split`:
+`sqlite3 coordinator.db "PRAGMA user_version = $(cat coordinator.db.version-before-split)"`.
 
 **Escrituras entre ficheros.** Una transacción que toca dos ficheros es atómica
 en cada uno pero no entre ellos. Al arrancar, el coordinador repara lo que un

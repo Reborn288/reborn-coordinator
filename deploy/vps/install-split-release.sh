@@ -18,15 +18,23 @@ DATA=${DATA:-/hdd/reborn}
 SERVICE=${SERVICE:-reborn-coordinator}
 HEALTH=${HEALTH:-http://127.0.0.1:8080/health}
 WAIT=${WAIT:-480}
-LEGACY_VERSION=28
 
 echo "$SHA  $NEW" | sha256sum -c -
 [ -f "$DATA/coordinator.db" ] || { echo "no existe $DATA/coordinator.db" >&2; exit 1; }
 for f in queue.db catalog.db history.db; do
   [ ! -e "$DATA/$f" ] || { echo "ya existe $DATA/$f: no es el primer arranque separado" >&2; exit 1; }
 done
-v=$(runuser -u reborn -- sqlite3 -readonly "$DATA/coordinator.db" "PRAGMA user_version")
-[ "$v" = "$LEGACY_VERSION" ] || { echo "coordinator.db está en la versión $v, se esperaba $LEGACY_VERSION" >&2; exit 1; }
+# La versión que tiene ahora coordinator.db es la que hay que devolverle si se
+# vuelve atrás (la separación la cambia a 1000). Se apunta junto a la base
+# para poder volver atrás a mano más tarde.
+LEGACY_VERSION=$(runuser -u reborn -- sqlite3 -readonly "$DATA/coordinator.db" "PRAGMA user_version")
+case "$LEGACY_VERSION" in
+  ''|*[!0-9]*) echo "no se pudo leer la versión de coordinator.db" >&2; exit 1 ;;
+esac
+[ "$LEGACY_VERSION" -lt 1000 ] || { echo "coordinator.db ya está separado (versión $LEGACY_VERSION)" >&2; exit 1; }
+echo "$LEGACY_VERSION" > "$DATA/coordinator.db.version-before-split"
+chown reborn:reborn "$DATA/coordinator.db.version-before-split"
+echo "coordinator.db en la versión $LEGACY_VERSION"
 
 rollback() {
   echo "$(date -u +%T) VUELTA ATRÁS"

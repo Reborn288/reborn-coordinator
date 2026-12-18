@@ -19,7 +19,7 @@
 //! TEMP triggers on every writer connection.
 //!
 //! The schema of the three files is derived from [`super::MIGRATIONS`], the
-//! history of the single-file database every coordinator up to 0.1.51 used
+//! history of the single-file database every coordinator up to 0.1.53 used
 //! (`coordinator.db`). That file is split once, by copying; its data is not
 //! written, only its `user_version` is set to [`LEGACY_SPLIT_MARK`] so an
 //! older coordinator refuses the out-of-date file.
@@ -534,9 +534,9 @@ pub fn split_legacy(layout: &Layout, now: i64) -> Result<SplitReport, StoreError
         std::fs::rename(from, to).map_err(|e| StoreError::Invalid(format!("split: {e}")))?;
     }
     // From here on coordinator.db is out of date. Mark it so a coordinator
-    // up to 0.1.51 refuses it ("database too far ahead") instead of running
+    // up to 0.1.53 refuses it ("database too far ahead") instead of running
     // on it and silently dropping what happened since the split; going back
-    // on purpose means `PRAGMA user_version = 28` on it (see
+    // on purpose means giving it back the version it had (see
     // docs/deployment.md). Only the header changes: its data is not touched.
     {
         let c = Connection::open(&layout.legacy)?;
