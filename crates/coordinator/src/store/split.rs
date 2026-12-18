@@ -86,6 +86,7 @@ pub const UPGRADES: &[(&str, &str)] = &[
         INSERT INTO hist.sqlite_sequence (name, seq)
             SELECT 'catalog_events', COALESCE(MAX(id), 0) FROM cat.catalog_events_old;",
     ),
+    ("cat", super::catalog_search::SCHEMA),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {
@@ -432,12 +433,13 @@ pub(crate) fn trigger_sql() -> &'static [String] {
     &ddl().triggers
 }
 
-/// The TEMP triggers that keep `jobs.repeated` and `jobs.dispatch_date` in
-/// step with the catalog. Writer connections only.
+/// The TEMP triggers that keep the queue and search index in step with the
+/// catalog. Writer connections only.
 pub(crate) fn create_triggers(conn: &Connection) -> Result<(), StoreError> {
     for sql in &ddl().triggers {
         conn.execute_batch(sql)?;
     }
+    conn.execute_batch(super::catalog_search::TRIGGERS)?;
     Ok(())
 }
 

@@ -678,16 +678,44 @@ impl Store {
             filters.push(format!("{p}c.episode = ?"));
             args.push(Value::Integer(e));
         }
+        let c = self.read();
+        let mut candidate_filter = "";
+        let mut candidate_args = Vec::new();
         if let Some(t) = q.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let pattern = like_escape(t);
+            // The search index only narrows the rows considered. Keep the
+            // original LIKE predicates below as the authority for matches.
+            // External-id queries already have selective id indexes and do
+            // not need the additional candidate lookup.
+            if !by_ids
+                && q.tmdb_id.is_none()
+                && let Some(match_query) = super::catalog_search::candidates(&c, Some(t))?
+            {
+                candidate_filter = "AND c.id IN (
+                    SELECT rowid FROM cat.catalog_file_search WHERE catalog_file_search MATCH ?
+                    UNION
+                    SELECT cf.id FROM tmdb_meta tm
+                    CROSS JOIN catalog_files cf ON cf.kind = tm.kind AND cf.tmdb_id = tm.tmdb_id
+                    WHERE tm.status = 'ok' AND tm.title LIKE ? ESCAPE '\\'
+                    UNION
+                    SELECT cf.id FROM content_meta cm
+                    CROSS JOIN catalog_files cf ON cf.kind = cm.kind AND cf.tmdb_id = cm.tmdb_id
+                    WHERE cm.title LIKE ? ESCAPE '\\'
+                )";
+                candidate_args = vec![
+                    Value::Text(match_query),
+                    Value::Text(pattern.clone()),
+                    Value::Text(pattern.clone()),
+                ];
+            }
             filters.push(
                 "(COALESCE(m.title, cm.title) LIKE ? ESCAPE '\\'
                   OR (c.tmdb_id IS NULL AND c.original_path_json LIKE ? ESCAPE '\\'))"
                     .into(),
             );
-            args.push(Value::Text(like_escape(t)));
-            args.push(Value::Text(like_escape(t)));
+            args.push(Value::Text(pattern.clone()));
+            args.push(Value::Text(pattern));
         }
-        let c = self.read();
         let state_filter = if super::spools::omicron_available(&c, now)? {
             "n.state = 'verified'"
         } else {
@@ -706,11 +734,12 @@ impl Store {
             "FROM catalog_files c
              JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
              {title_joins}
-             WHERE {filter}"
+             WHERE {filter} {candidate_filter}"
         );
+        let matching_args: Vec<_> = args.iter().chain(&candidate_args).collect();
         let total: i64 = c.query_row(
             &format!("SELECT COUNT(DISTINCT c.nzb_id) {matching}"),
-            rusqlite::params_from_iter(args.iter()),
+            rusqlite::params_from_iter(matching_args),
             |r| r.get(0),
         )?;
         // The page is picked from NZB ids and dates alone, and only those NZBs
@@ -718,6 +747,7 @@ impl Store {
         // every column (media JSON included) took about a minute per deep page
         // in production and held the store for all of it.
         let mut page = args.clone();
+        page.extend(candidate_args);
         page.push(Value::Integer(q.limit.clamp(0, 1000)));
         page.push(Value::Integer(q.offset.max(0)));
         page.extend(args.iter().cloned());

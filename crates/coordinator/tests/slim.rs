@@ -99,7 +99,8 @@ fn the_audit_trail_moves_to_history_without_losing_or_reusing_ids() {
         5
     );
     assert_eq!(count(&side, "SELECT COUNT(*) FROM hist.catalog_events"), 0);
-    assert_eq!(count(&side, "PRAGMA cat.user_version"), 2);
+    // The following catalog upgrade adds search without changing the audit trail.
+    assert_eq!(count(&side, "PRAGMA cat.user_version"), 3);
     assert_eq!(count(&side, "PRAGMA hist.user_version"), 2);
     assert_eq!(event_ids(&s, None), vec![5, 4, 3, 2, 1]);
 

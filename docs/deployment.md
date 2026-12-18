@@ -189,6 +189,37 @@ El log dice cuándo termina cada parte («slim: …»). El espacio liberado se
 reutiliza, pero el fichero no encoge hasta que se compacta (`VACUUM`), que es
 un paso aparte y planificado.
 
+### Índice de búsqueda del catálogo
+
+El arranque actualiza `catalog.db` de la versión 2 a la 3 y crea el índice
+FTS5 vacío. A partir de los cinco minutos, tras las tareas de compactación,
+el coordinador rellena el índice en tandas de 2.000 filas con pausas de 300 ms.
+Las búsquedas usan el recorrido de siempre hasta que el log indique
+`catalog search index ready`. Un reinicio reanuda el rellenado desde el
+último lote que se guardó.
+
+Para volver a 0.1.55, comprueba que `.prev` contiene ese binario y que
+`catalog.db` está en la versión 3. Con el servicio parado, ejecuta
+`deploy/vps/rollback-catalog-search.sql` sobre `catalog.db` para borrar el
+índice y su cursor y devolver el catálogo a la versión 2. La 0.1.55
+rechaza el catálogo mientras siga en la versión 3. Ejecuta estos comandos
+como root en la VPS desde el directorio que contiene el script.
+
+```sh
+/opt/reborn/bin/reborn-coordinator.prev --version
+runuser -u reborn -- sqlite3 -readonly /hdd/reborn/catalog.db 'PRAGMA user_version'
+systemctl stop reborn-coordinator
+runuser -u reborn -- sqlite3 -bail /hdd/reborn/catalog.db < rollback-catalog-search.sql &&
+  cp -a /opt/reborn/bin/reborn-coordinator.prev /opt/reborn/bin/reborn-coordinator &&
+  systemctl start reborn-coordinator
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+La reversión conserva las publicaciones y los tres ficheros separados.
+Si la release ya está disponible para el autoactualizador, desactívalo
+antes de arrancar la 0.1.55 mediante `REBORN_COORDINATOR_AUTO_UPDATE=false`
+en la configuración del servicio para evitar que vuelva a instalarla.
+
 ## Recuperación tras reinicios
 
 Las asignaciones activas siguen en la base de datos; los workers renuevan sus

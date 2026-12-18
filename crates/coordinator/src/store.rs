@@ -842,6 +842,7 @@ CREATE INDEX catalog_imdb ON catalog_files(imdb_id) WHERE imdb_id IS NOT NULL;
 ];
 
 mod api_keys;
+mod catalog_search;
 mod catalog_titles;
 mod content_meta;
 mod external_nzb;
@@ -4357,21 +4358,27 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<CatalogRow>, StoreError> {
         let c = self.read();
+        let trigrams = catalog_search::candidates(&c, search)?;
+        let kind = kind.map(Kind::as_str);
+        let limit = limit.clamp(1, 1000);
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&search, &confidence, &limit, &kind];
+        let candidates = if let Some(trigrams) = &trigrams {
+            args.push(trigrams);
+            "AND cf.id IN (
+                SELECT rowid FROM cat.catalog_file_search WHERE catalog_file_search MATCH ?5
+                UNION SELECT id FROM cat.catalog_files WHERE sha256 = ?1
+            )"
+        } else {
+            ""
+        };
         let mut st = c.prepare(&format!(
             "SELECT {CATALOG_COLUMNS}
              FROM catalog_files cf WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
                AND (?2 IS NULL OR confidence = ?2) AND (?4 IS NULL OR kind = ?4)
-             ORDER BY published_at DESC LIMIT ?3"
+               {candidates}
+             ORDER BY published_at DESC, cf.id DESC LIMIT ?3"
         ))?;
-        let rows = st.query_map(
-            params![
-                search,
-                confidence,
-                limit.clamp(1, 1000),
-                kind.map(Kind::as_str)
-            ],
-            catalog_row,
-        )?;
+        let rows = st.query_map(args.as_slice(), catalog_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

@@ -67,12 +67,30 @@ pub const SLIM_STEP: i64 = 2000;
 /// Slims `catalog.db` in the background, a few minutes after start: moves
 /// its old audit trail to `history.db`, then rewrites technical sheets
 /// written in full. Small steps with pauses, so claims and heartbeats get
-/// the writer; does nothing once both are done.
+/// the writer. Fills the catalog search index afterwards to avoid concurrent
+/// backfills on the same writer.
 pub fn spawn_slim(store: store::Store) -> tokio::task::JoinHandle<()> {
     const FIRST: Duration = Duration::from_secs(300);
     tokio::spawn(async move {
         tokio::time::sleep(FIRST).await;
         slim_catalog(&store, SLIM_STEP, Duration::from_millis(300)).await;
+        let mut indexed = 0;
+        loop {
+            match store.run(|s| s.fill_catalog_search_step(SLIM_STEP)).await {
+                Ok(Some(n)) if n > 0 => indexed += n,
+                Ok(Some(_)) => {
+                    tracing::info!(indexed, "catalog search index ready");
+                    break;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "catalog search backfill batch failed");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     })
 }
 
