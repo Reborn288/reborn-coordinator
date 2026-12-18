@@ -296,6 +296,7 @@ impl Store {
 
     /// Jobs of `kind` given up or waiting because their link was reported
     /// down (`failed`/`retrying` with that error or with down reports).
+    /// The error still identifies a confirmed link after its reports are pruned.
     /// With `apply` they go back to the queue as new: no attempts, error,
     /// delay or down reports. Other failures are left alone.
     pub fn reset_unavailable(

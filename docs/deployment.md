@@ -220,6 +220,22 @@ Si la release ya está disponible para el autoactualizador, desactívalo
 antes de arrancar la 0.1.55 mediante `REBORN_COORDINATOR_AUTO_UPDATE=false`
 en la configuración del servicio para evitar que vuelva a instalarla.
 
+### Informes de enlaces confirmados como caídos
+
+La retención de `history.db` borra por tandas los informes de un trabajo
+`failed` con el marcador de enlace caído cuando han pasado más de 48 horas
+desde su último informe y carece de asignaciones activas. La primera pasada
+de mantenimiento empieza diez minutos después del arranque. El log
+`retention: pruned history` registra las filas borradas de
+`job_unavailable_reports` en la pasada, con el límite habitual de 200.000
+filas más el final de la última tanda.
+
+El panel sigue reconociendo el trabajo por el marcador. «Reiniciar enlaces
+caídos» limpia los informes que queden, el error, el retraso y los intentos.
+SQLite reutiliza las páginas liberadas de `history.db`. La actualización
+conserva la versión del esquema, así que el binario 0.1.56 puede abrir las
+bases si hay que restaurarlo desde `.prev`.
+
 ## Recuperación tras reinicios
 
 Las asignaciones activas siguen en la base de datos; los workers renuevan sus

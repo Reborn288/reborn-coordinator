@@ -2019,6 +2019,100 @@ fn films_marked_down_go_back_to_the_queue() {
 }
 
 #[test]
+fn reset_after_pruning_starts_a_new_unavailable_confirmation() {
+    use reborn_coordinator::media::Kind;
+
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_typed("1,https://hoster.example/down,0,1080p,spa", Kind::Movie, T0)
+        .unwrap();
+    let job_id = a_job(&s);
+    let add_reporter = |i| {
+        let account = acc(i);
+        let (w, _) = worker(&s, &format!("reporter {i}"));
+        s.set_worker_source_account(&w, Some(&account)).unwrap();
+        (w, account)
+    };
+    let report = |w: &str, account: &str, now: i64| {
+        let a = s.claim(w, now).unwrap().unwrap().assignment;
+        assert_eq!(a.job_id, job_id);
+        fail_down(&s, w, a, Some(account), now + 1);
+    };
+    let prune = |now| {
+        let kind = Pruned::UnavailableReports;
+        let mut cursor = s.prune_start(kind).unwrap();
+        let mut deleted = 0;
+        loop {
+            let step = s.prune_step(kind, cursor, 2, now).unwrap();
+            deleted += step.deleted;
+            match step.next {
+                Some(next) => cursor = next,
+                None => return deleted,
+            }
+        }
+    };
+
+    let first = add_reporter(1);
+    report(&first.0, &first.1, T0);
+    assert!(s.claim(&first.0, T0 + 2).unwrap().is_none());
+    for i in 2..UNAVAILABLE_CONFIRMATIONS {
+        let (w, account) = add_reporter(i);
+        report(&w, &account, T0 + i * 2);
+        let job = s.job(&job_id).unwrap();
+        assert_eq!((job.state.as_str(), job.attempts), ("retrying", 0));
+    }
+
+    // The old votes still count and the same account can re-check once
+    // its exclusion expires. That re-check spends one attempt.
+    let now = T0 + UNAVAILABLE_SAME_ACCOUNT_SECS + 60;
+    assert_eq!(prune(now), 0);
+    report(&first.0, &first.1, now);
+    let retrying = s.job(&job_id).unwrap();
+    assert_eq!(
+        (retrying.state.as_str(), retrying.attempts),
+        ("retrying", 1)
+    );
+    let last = add_reporter(UNAVAILABLE_CONFIRMATIONS);
+    report(&last.0, &last.1, now + 2);
+    let closed = s.job(&job_id).unwrap();
+    assert_eq!((closed.state.as_str(), closed.attempts), ("failed", 1));
+    assert!(
+        closed
+            .last_error
+            .unwrap()
+            .starts_with(LINK_UNAVAILABLE_ERROR)
+    );
+
+    let reset_at = now + UNAVAILABLE_SAME_ACCOUNT_SECS + 4;
+    assert_eq!(prune(reset_at), UNAVAILABLE_CONFIRMATIONS as usize);
+    let preview = s.reset_unavailable(Kind::Movie, false, reset_at).unwrap();
+    assert_eq!((preview.jobs, preview.applied), (1, false));
+    assert_eq!(s.job(&job_id).unwrap().state, "failed");
+    let applied = s.reset_unavailable(Kind::Movie, true, reset_at).unwrap();
+    assert_eq!((applied.jobs, applied.applied), (1, true));
+    let reset = s.job(&job_id).unwrap();
+    assert_eq!(
+        (reset.state.as_str(), reset.attempts, reset.not_before),
+        ("pending", 0, 0)
+    );
+    assert_eq!(reset.last_error, None);
+
+    for i in 1..=UNAVAILABLE_CONFIRMATIONS {
+        let (w, account) = add_reporter(UNAVAILABLE_CONFIRMATIONS + i);
+        let at = reset_at + i * 2;
+        report(&w, &account, at);
+        let job = s.job(&job_id).unwrap();
+        assert_eq!(job.attempts, 0);
+        if i < UNAVAILABLE_CONFIRMATIONS {
+            assert_eq!(job.state, "retrying", "new account {i}");
+            assert!(s.claim(&w, at + 2).unwrap().is_none());
+        } else {
+            assert_eq!(job.state, "failed");
+            assert!(job.last_error.unwrap().starts_with(LINK_UNAVAILABLE_ERROR));
+        }
+    }
+}
+
+#[test]
 fn titles_tmdb_does_not_know_go_last() {
     use reborn_coordinator::media::Kind;
     use reborn_coordinator::tmdb::{Fetched, Wanted};

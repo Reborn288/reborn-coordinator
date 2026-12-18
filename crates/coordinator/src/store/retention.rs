@@ -8,22 +8,23 @@
 //! * `assignments`: every lease of a job that may still be handed out (the
 //!   claim skips replica jobs a worker already held), and any closed one of a
 //!   finished job for 30 days. Active leases are never touched.
-//! * `job_unavailable_reports`: all of them while the job is open (they add
-//!   up to the 10 accounts that give a link up, and the content reset reads
-//!   them); a finished job's after 2 days.
+//! * `job_unavailable_reports`: all of them while the job can be assigned.
+//!   Finished jobs keep recent reports for 2 days. A failed link confirmed
+//!   down keeps its full set for 2 days after the last report and while an
+//!   assignment is active.
 //! * `replica_reports`: the current round of every NZB (the panel's replica
 //!   summary and replay checks read it) and anything from the last 30 days.
 //!
 //! `catalog_events` (the catalog's own audit trail, in history.db) is kept.
 
-use super::{Store, StoreError};
+use super::{LINK_UNAVAILABLE_PREFIX, Store, StoreError};
 use rusqlite::params;
 
 /// How long closed history stays.
 pub const RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 /// How long `events` stay.
 pub const EVENTS_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
-/// Grace for the down reports of a job that just finished.
+/// Grace for the down reports of a finished or confirmed unavailable job.
 const FINISHED_REPORTS_SECS: i64 = 2 * 24 * 60 * 60;
 /// Job states after which a job is never handed out again (`failed` jobs
 /// go back to the queue on a retry round, so they stay open).
@@ -67,11 +68,24 @@ impl Pruned {
                    AND COALESCE(a.ended_at, a.assigned_at) < ?3 - {RETENTION_SECS}
                    AND j.state IN {FINISHED}"
             ),
+            // Drive the join from the bounded rowid window. With the state
+            // branches SQLite can otherwise walk every failed job per step.
             Pruned::UnavailableReports => format!(
-                "SELECT r.rowid FROM job_unavailable_reports r JOIN jobs j ON j.id = r.job_id
+                "SELECT r.rowid FROM job_unavailable_reports r CROSS JOIN jobs j ON j.id = r.job_id
                  WHERE r.rowid > ?1 AND r.rowid <= ?2
                    AND r.reported_at < ?3 - {FINISHED_REPORTS_SECS}
-                   AND j.state IN {FINISHED}"
+                   AND (
+                       j.state IN {FINISHED}
+                       OR (
+                           j.state = 'failed'
+                           AND substr(j.last_error, 1, length('{LINK_UNAVAILABLE_PREFIX}')) = '{LINK_UNAVAILABLE_PREFIX}'
+                           AND NOT EXISTS (SELECT 1 FROM assignments a
+                               WHERE a.job_id = j.id AND a.state = 'active')
+                           AND NOT EXISTS (SELECT 1 FROM job_unavailable_reports recent
+                               WHERE recent.job_id = r.job_id
+                                 AND recent.reported_at >= ?3 - {FINISHED_REPORTS_SECS})
+                       )
+                   )"
             ),
             Pruned::ReplicaReports => format!(
                 "SELECT a.rowid FROM replica_reports a JOIN replica_checks c ON c.nzb_id = a.nzb_id
@@ -143,5 +157,35 @@ impl Store {
             deleted,
             next: (!done).then_some(until),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::QueueSettings;
+
+    #[test]
+    fn unavailable_sweep_starts_with_the_rowid_window() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let conn = store.read();
+        let kind = Pruned::UnavailableReports;
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN DELETE FROM {} WHERE rowid IN ({})",
+                kind.table(),
+                kind.candidates()
+            ))
+            .unwrap()
+            .query_map(params![0, 2000, 1_800_000_000], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line
+                    .starts_with("SEARCH r USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)")),
+            "{plan:?}"
+        );
     }
 }

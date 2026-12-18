@@ -210,6 +210,127 @@ fn retention_keeps_open_work_and_recent_history() {
     assert_eq!(s.job(&open.job_id).unwrap().id, open.job_id);
 }
 
+#[test]
+fn confirmed_down_reports_wait_for_the_whole_jobs_grace_and_no_active_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("coordinator.db");
+    let s = Store::open(&db, settings()).unwrap();
+    let cases = [
+        ("eligible", "failed", LINK_UNAVAILABLE_ERROR),
+        (
+            "legacy",
+            "failed",
+            "link unavailable: reported down by 3 different accounts",
+        ),
+        ("fresh", "failed", LINK_UNAVAILABLE_ERROR),
+        ("boundary", "failed", LINK_UNAVAILABLE_ERROR),
+        ("leased", "failed", LINK_UNAVAILABLE_ERROR),
+        ("other-error", "failed", "error: link unavailable"),
+        ("retrying", "retrying", LINK_UNAVAILABLE_ERROR),
+        ("pending", "pending", LINK_UNAVAILABLE_ERROR),
+    ];
+    let links = cases
+        .iter()
+        .map(|(name, _, _)| format!("https://hoster.example/{name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.import_links(&links, 0, T0).unwrap();
+    let enrollment = s.create_enrollment_token("fixture", 3600, T0).unwrap();
+    let (worker, _) = s
+        .register_worker(&enrollment, "worker", "test", "0.1", T0)
+        .unwrap();
+    let side = split::connect(&db).unwrap();
+    for (name, state, marker) in cases {
+        side.execute(
+            "UPDATE jobs SET state = ?2, last_error = ?3 WHERE link = ?1",
+            params![format!("https://hoster.example/{name}"), state, marker],
+        )
+        .unwrap();
+        side.execute(
+            "INSERT INTO job_unavailable_reports (job_id, account, worker_id, reported_at)
+             SELECT id, 'old', ?2, ?3 FROM jobs WHERE link = ?1",
+            params![
+                format!("https://hoster.example/{name}"),
+                worker,
+                T0 - 3 * DAY
+            ],
+        )
+        .unwrap();
+    }
+    // Insert the newest evidence outside the rowid window with the older
+    // reports. The cutoff applies to the whole job.
+    for (name, reported_at) in [("fresh", T0 - DAY), ("boundary", T0 - 2 * DAY)] {
+        side.execute(
+            "INSERT INTO job_unavailable_reports (job_id, account, worker_id, reported_at)
+             SELECT id, 'newer', ?2, ?3 FROM jobs WHERE link = ?1",
+            params![
+                format!("https://hoster.example/{name}"),
+                worker,
+                reported_at
+            ],
+        )
+        .unwrap();
+    }
+    side.execute(
+        "INSERT INTO assignments (id, job_id, worker_id, lease_token_hash, attempt,
+             state, assigned_at, expires_at)
+         SELECT 'active-lease', id, ?1, 'x', 1, 'active', ?2, ?2 + 100
+         FROM jobs WHERE link = 'https://hoster.example/leased'",
+        params![worker, T0],
+    )
+    .unwrap();
+    let report_counts = || {
+        side.prepare(
+            "SELECT j.link, COUNT(*) FROM job_unavailable_reports r
+             JOIN jobs j ON j.id = r.job_id GROUP BY j.link ORDER BY j.link",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            let link: String = r.get(0)?;
+            Ok((
+                link.rsplit('/').next().unwrap().to_string(),
+                r.get::<_, i64>(1)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    assert!(prune_all(&s, T0).contains(&(Pruned::UnavailableReports, 2)));
+    let left = report_counts();
+    assert_eq!(
+        left.iter()
+            .map(|(name, n)| (name.as_str(), *n))
+            .collect::<Vec<_>>(),
+        [
+            ("boundary", 2),
+            ("fresh", 2),
+            ("leased", 1),
+            ("other-error", 1),
+            ("pending", 1),
+            ("retrying", 1),
+        ]
+    );
+    side.execute(
+        "UPDATE assignments SET state = 'expired', ended_at = ?1 WHERE id = 'active-lease'",
+        [T0 + 1],
+    )
+    .unwrap();
+    assert!(prune_all(&s, T0 + 1).contains(&(Pruned::UnavailableReports, 3)));
+    let left = report_counts();
+    assert_eq!(
+        left.iter()
+            .map(|(name, n)| (name.as_str(), *n))
+            .collect::<Vec<_>>(),
+        [
+            ("fresh", 2),
+            ("other-error", 1),
+            ("pending", 1),
+            ("retrying", 1)
+        ]
+    );
+}
+
 /// A pass stops a table once it deleted `max_rows`; the next pass resumes.
 #[tokio::test]
 async fn a_pass_deletes_at_most_its_limit() {
