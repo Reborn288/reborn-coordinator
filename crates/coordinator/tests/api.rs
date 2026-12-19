@@ -898,3 +898,190 @@ async fn debrid_advert_is_not_published() {
         "{job}"
     );
 }
+
+/// The uploaders' «Catálogo» routes end to end over HTTP: a worker publishes
+/// a version, browses it (marked as its own), reads the facets and more
+/// versions, and gets the NZB only with its preview token.
+#[tokio::test]
+async fn uploader_catalogue_tab_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    let st = store::Store::open(&db, store::QueueSettings::default()).unwrap();
+    let salt = [7u8; 16];
+    let state = api::state(
+        st,
+        api::AppConfig {
+            nzb_dir: dir.path().join("nzb"),
+            admin_password_hash: api::hash_password(&salt, PW),
+            admin_salt: salt,
+            secure_cookies: false,
+            trust_proxy: false,
+            offline_after_secs: 300,
+            recommended: Default::default(),
+            telegram: Default::default(),
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let _task = tokio::spawn(async move {
+        let _ = serve(l, state).await;
+    });
+    let c = client();
+    let (session, csrf) = login(&c, &base).await;
+    let admin = |p: &str| {
+        c.post(format!("{base}/api/v1/admin{p}"))
+            .header("cookie", &session)
+            .header("x-csrf-token", &csrf)
+    };
+    admin("/jobs/import")
+        .json(&json!({"kind": "movie", "text": "tmdb,enlace,prioridad,calidad,audio\n1366,https://hoster.example/rocky,0,2160p,spa"}))
+        .send()
+        .await
+        .unwrap();
+    let mut tokens = vec![];
+    for name in ["w1", "w2"] {
+        let enr: Value = admin("/enrollment-tokens")
+            .json(&json!({"label": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let w: Value = c
+            .post(format!("{base}/api/v1/worker/register"))
+            .json(&json!({"protocol_version": 1, "enrollment_token": enr["enrollment_token"], "worker_name": name, "platform": "test", "app_version": "0"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens.push(w["worker_token"].as_str().unwrap().to_string());
+    }
+    let claim: Value = c
+        .post(format!("{base}/api/v1/worker/claim"))
+        .bearer_auth(&tokens[0])
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = &claim["assignment"];
+    let xml = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;r.mkv&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">rocky@x</segment></segments></file></nzb>"#;
+    let r = c
+        .post(format!("{base}/api/v1/worker/complete"))
+        .bearer_auth(&tokens[0])
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": a["lease_token"], "nzb_xml": xml,
+            "files": [{"original_name": "Rocky (1976) 2160p (R) [spa, eng].mkv", "publish_name": "r.mkv", "size": 60_000_000_000u64, "sha256": "e".repeat(64),
+                "media_info": {"width": 3840, "height": 2160, "video_codec": "hevc", "audio": [{"codec": "TrueHD", "channels": 8, "language": "spa"}, {"codec": "AC3", "channels": 6, "language": "eng"}],
+                    "duration_secs": 7200, "container_ext": "mkv"}}],
+            "source_id": null, "bytes_downloaded": 10, "bytes_uploaded": 12}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let done: Value = r.json().await.unwrap();
+    assert!(done["nzb_id"].is_string(), "{done}");
+
+    // The background fill, as the coordinator runs it.
+    let side = store::Store::open(&db, store::QueueSettings::default()).unwrap();
+    while side.fill_catalog_facets_step(500).unwrap().is_some() {}
+
+    let post = |route: &str, token: Option<&str>, body: Value| {
+        let mut req = c.post(format!("{base}/api/v1/worker/{route}")).json(&body);
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req.send()
+    };
+    for route in [
+        "catalog-browse",
+        "catalog-facets",
+        "catalog-title-versions",
+        "catalog-preview",
+    ] {
+        assert_eq!(
+            post(route, None, json!({})).await.unwrap().status(),
+            401,
+            "{route}"
+        );
+    }
+    let page: reborn_protocol::CatalogBrowseResponse = post(
+        "catalog-browse",
+        Some(&tokens[0]),
+        json!({"resolutions": ["2160p"], "sources": ["Remux"], "audio_languages": ["spa"], "mine": true}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(page.total, 1, "{page:?}");
+    let version = &page.titles[0].versions[0];
+    assert!(version.mine && version.matches);
+    assert_eq!(page.titles[0].tmdb_id, Some(1366));
+    let other: reborn_protocol::CatalogBrowseResponse =
+        post("catalog-browse", Some(&tokens[1]), json!({"mine": true}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(other.total, 0, "only the uploader's own versions");
+
+    let facets: reborn_protocol::CatalogFacetsResponse =
+        post("catalog-facets", Some(&tokens[1]), json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert!(facets.complete);
+    assert_eq!(facets.versions, 1);
+    assert!(
+        facets.sources.iter().any(|v| v.value == "Remux"),
+        "{facets:?}"
+    );
+
+    let more: reborn_protocol::CatalogTitleVersionsResponse = post(
+        "catalog-title-versions",
+        Some(&tokens[1]),
+        json!({"kind": "movie", "tmdb_id": 1366, "tvdb_id": null}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(more.versions.len(), 1);
+
+    // The token is the uploader's: another worker gets 410, the owner the NZB.
+    let token = json!({"preview": version.preview});
+    assert_eq!(
+        post("catalog-preview", Some(&tokens[1]), token.clone())
+            .await
+            .unwrap()
+            .status(),
+        410
+    );
+    let r = post("catalog-preview", Some(&tokens[0]), token)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let preview: reborn_protocol::CatalogPreviewResponse = r.json().await.unwrap();
+    assert!(preview.nzb_xml.contains("rocky@x"));
+    assert_eq!(
+        post(
+            "catalog-preview",
+            Some(&tokens[0]),
+            json!({"preview": "x.1.y"})
+        )
+        .await
+        .unwrap()
+        .status(),
+        410
+    );
+}
