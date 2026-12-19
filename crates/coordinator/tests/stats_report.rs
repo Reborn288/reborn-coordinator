@@ -1,4 +1,4 @@
-//! Hourly Telegram summary (D41): contents, terabytes and the top 3.
+//! Telegram summary at 10:00 and 22:00 (D41): contents, terabytes and the top 3.
 
 use axum::extract::State;
 use axum::routing::post;
@@ -11,8 +11,10 @@ use reborn_providers::net_guard::NetPolicy;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-/// An o'clock instant (multiple of 3600).
-const T0: i64 = 1_800_000_000; // multiple of 3600
+/// A summary slot: 2027-01-15 10:00 in Madrid (CET).
+const T0: i64 = 1_800_003_600;
+/// From one slot to the next (10:00 → 22:00 in winter).
+const SLOT: i64 = 12 * 3600;
 const OFFLINE: i64 = 300;
 const TB: u64 = 1_000_000_000_000;
 
@@ -100,15 +102,15 @@ fn renders_contents_terabytes_and_top_three() {
     assert!(!text.contains("luis"), "only the top 3: {text}");
     assert!(
         !text.contains("(+"),
-        "no gains without a previous hour: {text}"
+        "no gains without a previous summary: {text}"
     );
 
-    // An hour later pepe overtakes marta.
+    // At 22:00 pepe has overtaken marta.
     let prev = Previous::of(&snap, T0);
     links(&s, 1);
-    upload(&s, &pepe, 3 * TB / 2, T0 + 3600);
-    let snap = s.community_report(T0 + 3601, OFFLINE).unwrap();
-    let text = stats_report::render(&snap, Some(&prev), T0 + 3601);
+    upload(&s, &pepe, 3 * TB / 2, T0 + SLOT);
+    let snap = s.community_report(T0 + SLOT + 1, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT + 1);
     assert!(text.contains("Contenidos: <b>6</b> (+1)"), "{text}");
     assert!(
         text.contains("Subido: <b>12,00 TB</b> (+1,50 TB)"),
@@ -123,7 +125,7 @@ fn renders_contents_terabytes_and_top_three() {
         "{text}"
     );
     assert!(
-        text.contains("🔥 Más rápido esta hora: <b>pepe</b> (+1,50 TB)"),
+        text.contains("🔥 Más rápido desde las 10:00: <b>pepe</b> (+1,50 TB)"),
         "{text}"
     );
 }
@@ -149,7 +151,7 @@ fn hidden_community_still_reports_and_empty_ranking_is_friendly() {
 }
 
 #[tokio::test]
-async fn sends_to_the_topic_once_per_hour() {
+async fn sends_to_the_topic_once_per_slot() {
     let sent: Arc<Mutex<Vec<Value>>> = Arc::default();
     let app = Router::new()
         .route(
@@ -191,9 +193,15 @@ async fn sends_to_the_topic_once_per_hour() {
             .await
             .unwrap()
     );
-    // A restart within the same hour does not repeat it…
+    // A restart within the same slot does not repeat it…
     assert!(
         !stats_report::send(&s, &client, OFFLINE, T0 + 5, true)
+            .await
+            .unwrap()
+    );
+    // …nor does the next hour: the next one is at 22:00…
+    assert!(
+        !stats_report::send(&s, &client, OFFLINE, T0 + 3601, true)
             .await
             .unwrap()
     );
@@ -204,7 +212,7 @@ async fn sends_to_the_topic_once_per_hour() {
             .unwrap()
     );
     assert!(
-        stats_report::send(&s, &client, OFFLINE, T0 + 3601, true)
+        stats_report::send(&s, &client, OFFLINE, T0 + SLOT + 1, true)
             .await
             .unwrap()
     );
@@ -225,9 +233,9 @@ async fn sends_to_the_topic_once_per_hour() {
 }
 
 /// Someone entering the remembered ranking from further down gains only
-/// what they uploaded this hour, never their whole history.
+/// what they uploaded since the previous summary, never their whole history.
 #[test]
-fn fastest_counts_only_this_hour_for_newcomers_from_below() {
+fn fastest_counts_only_since_the_previous_summary_for_newcomers_from_below() {
     let s = store();
     links(&s, 60);
     let first = worker(&s, "w0", Some("w0"));
@@ -242,16 +250,16 @@ fn fastest_counts_only_this_hour_for_newcomers_from_below() {
     let prev = Previous::of(&snap, T0);
     assert!(prev.complete && prev.ranking.len() > 50, "{prev:?}");
 
-    upload(&s, &rafa, 3 * TB / 2, T0 + 3600);
-    upload(&s, &first, TB / 2, T0 + 3601);
-    let snap = s.community_report(T0 + 3602, OFFLINE).unwrap();
-    let text = stats_report::render(&snap, Some(&prev), T0 + 3602);
+    upload(&s, &rafa, 3 * TB / 2, T0 + SLOT);
+    upload(&s, &first, TB / 2, T0 + SLOT + 1);
+    let snap = s.community_report(T0 + SLOT + 2, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT + 2);
     assert!(
         text.contains("Subido: <b>113,00 TB</b> (+2,00 TB)"),
         "{text}"
     );
     assert!(
-        text.contains("🔥 Más rápido esta hora: <b>rafa</b> (+1,50 TB)"),
+        text.contains("🔥 Más rápido desde las 10:00: <b>rafa</b> (+1,50 TB)"),
         "{text}"
     );
 
@@ -264,18 +272,45 @@ fn fastest_counts_only_this_hour_for_newcomers_from_below() {
         !legacy.ranking.values().any(|e| e.bytes == TB),
         "{legacy:?}"
     );
-    let text = stats_report::render(&snap, Some(&legacy), T0 + 3602);
+    let text = stats_report::render(&snap, Some(&legacy), T0 + SLOT + 2);
     assert!(
-        text.contains("🔥 Más rápido esta hora: <b>w0</b> (+500,00 GB)"),
+        text.contains("🔥 Más rápido desde las 10:00: <b>w0</b> (+500,00 GB)"),
         "{text}"
     );
 
     // And no one can gain more than the whole community did.
     let mut stale = prev;
     stale.total_bytes = snap.total_bytes_uploaded - TB;
-    let text = stats_report::render(&snap, Some(&stale), T0 + 3602);
+    let text = stats_report::render(&snap, Some(&stale), T0 + SLOT + 2);
     assert!(
-        text.contains("🔥 Más rápido esta hora: <b>rafa</b> (+1,00 TB)"),
+        text.contains("🔥 Más rápido desde las 10:00: <b>rafa</b> (+1,00 TB)"),
         "{text}"
     );
+}
+
+/// After the update, the last summary of the hourly coordinator is still a
+/// baseline if it is newer than the previous slot; an older one is not.
+#[test]
+fn an_hourly_baseline_still_gives_gains_until_the_previous_slot() {
+    let s = store();
+    links(&s, 2);
+    let w = worker(&s, "a", Some("marta"));
+    upload(&s, &w, TB, T0 - 4 * 3600);
+    let snap = s.community_report(T0 - 3 * 3600, OFFLINE).unwrap();
+    // sent at 07:00 by an hourly coordinator
+    let hourly = Previous::of(&snap, T0 - 3 * 3600);
+    upload(&s, &w, TB, T0 - 60);
+    let snap = s.community_report(T0 + 1, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, Some(&hourly), T0 + 1);
+    assert!(text.contains("Subido: <b>2,00 TB</b> (+1,00 TB)"), "{text}");
+    assert!(
+        text.contains("🔥 Más rápido desde las 07:00: <b>marta</b> (+1,00 TB)"),
+        "{text}"
+    );
+
+    // one from before yesterday's 22:00 is too old
+    let mut old = hourly;
+    old.hour = T0 - SLOT - 3600;
+    let text = stats_report::render(&snap, Some(&old), T0 + 1);
+    assert!(!text.contains("(+"), "{text}");
 }

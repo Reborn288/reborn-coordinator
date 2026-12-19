@@ -1,6 +1,7 @@
-//! Hourly community summary posted to a Telegram group, optionally to one
-//! forum topic: published contents, total uploaded and the top 3 of the
-//! ranking, with what changed since the previous hour.
+//! Community summary posted twice a day (10:00 and 22:00, Madrid time) to a
+//! Telegram group, optionally to one forum topic: published contents, total
+//! uploaded and the top 3 of the ranking, with what changed since the
+//! previous summary.
 //!
 //! Configured from the admin panel (chat id + topic id); it reuses the bot
 //! token of the NZB backup. Without a chat id the task stays idle. Sending
@@ -25,6 +26,50 @@ const KEY_LAST: &str = "telegram_stats_last";
 
 /// Shown time zone; UTC if the system lacks time zone data.
 const TIME_ZONE: &str = "Europe/Madrid";
+
+/// Local hours (in [`TIME_ZONE`]) at which the summary is posted.
+pub const SLOT_HOURS: [i8; 2] = [10, 22];
+
+fn time_zone() -> jiff::tz::TimeZone {
+    jiff::tz::TimeZone::get(TIME_ZONE).unwrap_or(jiff::tz::TimeZone::UTC)
+}
+
+/// The slot instants (unix seconds) of the day before, the day of and the
+/// day after `now`, in order.
+fn slots_around(now: i64) -> Vec<i64> {
+    let tz = time_zone();
+    let Ok(ts) = jiff::Timestamp::from_second(now) else {
+        return Vec::new();
+    };
+    let today = ts.to_zoned_datetime(tz.clone()).date();
+    let mut out = Vec::new();
+    for day in [today.yesterday(), Ok(today), today.tomorrow()] {
+        let Ok(day) = day else { continue };
+        for h in SLOT_HOURS {
+            if let Ok(z) = day.at(h, 0, 0, 0).to_zoned_datetime(tz.clone()) {
+                out.push(z.timestamp().as_second());
+            }
+        }
+    }
+    out
+}
+
+/// Start of the latest slot at or before `now`.
+pub fn slot_start(now: i64) -> i64 {
+    slots_around(now)
+        .into_iter()
+        .rfind(|&s| s <= now)
+        .unwrap_or(now - now.rem_euclid(3600))
+}
+
+/// Seconds until the next slot (always > 0).
+pub fn secs_until_next_slot(now: i64) -> u64 {
+    let next = slots_around(now)
+        .into_iter()
+        .find(|&s| s > now)
+        .unwrap_or(now + 3600 - now.rem_euclid(3600));
+    (next - now) as u64
+}
 
 /// A topic id is a positive integer (`message_thread_id`).
 pub fn valid_topic_id(t: &str) -> bool {
@@ -65,7 +110,8 @@ pub struct PrevEntry {
 /// Figures of the previous scheduled summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Previous {
-    /// Start of the hour it was sent for (unix seconds).
+    /// Start of the slot it was sent for (unix seconds). Named `hour`
+    /// because summaries used to be hourly; the stored JSON keeps the name.
     pub hour: i64,
     pub contents: u64,
     pub total_bytes: u64,
@@ -100,11 +146,6 @@ impl Previous {
             complete: true,
         }
     }
-}
-
-/// Seconds until the next o'clock (always > 0).
-pub fn secs_until_next_hour(now: i64) -> u64 {
-    (3600 - now.rem_euclid(3600)) as u64
 }
 
 /// `12345` → `12.345`.
@@ -159,10 +200,12 @@ fn name(e: &RankingEntry) -> String {
     }
 }
 
-/// The message. `prev` gives the gains when it is from the previous hour.
+/// The message. `prev` gives the gains when it is from the previous slot or
+/// later (a summary saved by an hourly coordinator also counts).
 pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> String {
-    let hour = now - now.rem_euclid(3600);
-    let prev = prev.filter(|p| p.hour == hour - 3600 || p.hour == hour);
+    let slot = slot_start(now);
+    let previous_slot = slot_start(slot - 1);
+    let prev = prev.filter(|p| p.hour >= previous_slot && p.hour <= slot);
     let mut s = format!("📊 <b>Reborn · {}</b>\n\n", local_time(now));
 
     s.push_str(&format!(
@@ -220,7 +263,7 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
         s.push('\n');
     }
 
-    // Who gained the most this hour. Nobody can gain more than the whole
+    // Who gained the most since the previous summary. Nobody can gain more than the whole
     // community did, and without a baseline for an entry its gain is unknown.
     if let Some(p) = prev {
         let community = snap.total_bytes_uploaded.saturating_sub(p.total_bytes);
@@ -239,7 +282,8 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
             .max_by_key(|(g, e)| (*g, std::cmp::Reverse(e.position)));
         if let Some((gained, e)) = best {
             s.push_str(&format!(
-                "\n🔥 Más rápido esta hora: <b>{}</b> (+{})",
+                "\n🔥 Más rápido desde las {}: <b>{}</b> (+{})",
+                local_time(p.hour),
                 name(e),
                 size(gained)
             ));
@@ -249,8 +293,8 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
 }
 
 /// Builds and sends the summary. `scheduled` summaries are sent at most
-/// once per hour (a restart does not repeat one) and become the baseline
-/// for the next hour's gains; manual ones (the admin's "send now") do not.
+/// once per slot (a restart does not repeat one) and become the baseline
+/// for the next slot's gains; manual ones (the admin's "send now") do not.
 /// Returns whether a message was sent.
 pub async fn send(
     store: &Store,
@@ -259,7 +303,7 @@ pub async fn send(
     now: i64,
     scheduled: bool,
 ) -> Result<bool, String> {
-    let hour = now - now.rem_euclid(3600);
+    let hour = slot_start(now);
     let loaded = store
         .run(move |s| {
             let Some(cfg) = config(s)? else {
@@ -293,7 +337,7 @@ pub async fn send(
     Ok(true)
 }
 
-/// Sends the summary every hour on the hour while it is configured.
+/// Sends the summary at every slot ([`SLOT_HOURS`]) while it is configured.
 pub fn spawn(
     store: Store,
     client: Arc<TelegramClient>,
@@ -301,15 +345,15 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            // a second late, so the clock is surely past the hour
-            let wait = secs_until_next_hour(crate::api::now()) + 1;
+            // a second late, so the clock is surely past the slot
+            let wait = secs_until_next_slot(crate::api::now()) + 1;
             tokio::time::sleep(Duration::from_secs(wait)).await;
             let now = crate::api::now();
             match send(&store, &client, offline_after, now, true).await {
-                Ok(true) => tracing::info!("hourly Telegram summary sent"),
+                Ok(true) => tracing::info!("Telegram summary sent"),
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "hourly Telegram summary failed");
+                    tracing::warn!(error = %e, "Telegram summary failed");
                     let detail = e.clone();
                     let _ = store
                         .run(move |s| {
@@ -336,11 +380,28 @@ mod tests {
         assert_eq!(size(512), "512 B");
         assert_eq!(terabytes(123_450_000_000_000), "123,45 TB");
         assert_eq!(escape("<a&b>"), "&lt;a&amp;b&gt;");
-        assert_eq!(secs_until_next_hour(7200), 3600);
-        assert_eq!(secs_until_next_hour(7201), 3599);
         assert!(valid_topic_id("42"));
         assert!(!valid_topic_id("0"));
         assert!(!valid_topic_id("-5"));
         assert!(!valid_topic_id("abc"));
+    }
+
+    #[test]
+    fn slots_at_ten_and_twenty_two_madrid_time() {
+        // 2027-01-15 10:00 and 22:00 CET (UTC+1)
+        let morning = 1_800_003_600;
+        let evening = 1_800_046_800;
+        assert_eq!(slot_start(morning), morning);
+        assert_eq!(slot_start(morning + 5), morning);
+        assert_eq!(slot_start(morning - 1), evening - 86_400);
+        assert_eq!(slot_start(evening + 3_600), evening);
+        assert_eq!(secs_until_next_slot(morning), 12 * 3_600);
+        assert_eq!(secs_until_next_slot(morning - 1), 1);
+        assert_eq!(secs_until_next_slot(evening + 1), 12 * 3_600 - 1);
+        // 2027-07-01 10:00 CEST (UTC+2)
+        assert_eq!(slot_start(1_814_428_800 + 60), 1_814_428_800);
+        // The clocks go forward on 2027-03-28: 22:00 CET → 10:00 CEST is 11 h.
+        assert_eq!(secs_until_next_slot(1_806_181_200), 11 * 3_600);
+        assert_eq!(slot_start(1_806_220_800 - 1), 1_806_181_200);
     }
 }

@@ -180,7 +180,7 @@ export interface UpdateStatus {
 export interface Settings {
   telegram_chat_id: string | null;
   telegram_token_set: boolean;
-  /** Group and forum topic of the hourly summary. */
+  /** Group and forum topic of the Telegram summary. */
   telegram_stats_chat_id: string | null;
   telegram_stats_topic_id: string | null;
   latest_worker_version: string | null;

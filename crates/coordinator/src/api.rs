@@ -1471,7 +1471,7 @@ struct SettingsView {
     telegram_chat_id: Option<String>,
     /// Whether a bot token is stored (the token itself is never returned).
     telegram_token_set: bool,
-    /// Group and forum topic of the hourly summary (D41).
+    /// Group and forum topic of the Telegram summary (D41).
     telegram_stats_chat_id: Option<String>,
     telegram_stats_topic_id: Option<String>,
     latest_worker_version: Option<String>,
@@ -1583,7 +1583,7 @@ async fn save_settings(
         && !c.is_empty()
         && !valid_chat_id(c)
     {
-        return Err(bad("invalid Telegram chat id for the hourly summary"));
+        return Err(bad("invalid Telegram chat id for the summary"));
     }
     if let Some(t) = &stats_topic
         && !t.is_empty()
@@ -1688,7 +1688,7 @@ async fn telegram_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Sends the hourly summary right now (it does not count as the hour's).
+/// Sends the summary right now (it does not count as the slot's).
 async fn telegram_stats_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
     let client = st
         .telegram
@@ -2844,7 +2844,7 @@ pub fn spawn_api_key_usage_flush(state: &Shared) -> tokio::task::JoinHandle<()> 
     })
 }
 
-/// Starts the hourly Telegram summary (idle until it is configured).
+/// Starts the Telegram summary at 10:00 and 22:00 (idle until it is configured).
 pub fn spawn_stats_report(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
     Some(crate::stats_report::spawn(
         state.store.clone(),

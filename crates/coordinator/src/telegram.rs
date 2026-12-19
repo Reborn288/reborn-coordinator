@@ -273,7 +273,7 @@ pub struct TelegramClient {
     http: reqwest::Client,
     endpoint: TelegramEndpoint,
     /// One limiter per chat: Telegram limits each chat separately, so the
-    /// hourly summary to its group never waits behind NZB backups to another.
+    /// summary to its group never waits behind NZB backups to another.
     pacing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<TelegramPacing>>>>,
 }
 
