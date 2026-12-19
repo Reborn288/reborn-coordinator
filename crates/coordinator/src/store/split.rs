@@ -90,6 +90,9 @@ pub const UPGRADES: &[(&str, &str)] = &[
     // 4. Filter rows of the uploaders' «Catálogo» tab (see `uploader_browse`),
     //    filled in the background.
     ("cat", super::uploader_browse::SCHEMA),
+    // 5. The same filter rows read again: `(R)` is a Remux and codecs are
+    //    not audio languages.
+    ("cat", super::uploader_browse::RECOMPUTE),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {

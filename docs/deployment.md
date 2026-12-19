@@ -244,6 +244,12 @@ runuser -u reborn -- sqlite3 -bail /hdd/reborn/catalog.db < rollback-uploader-ca
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
+La 0.1.60 pasa `catalog.db` a la versión 5: vacía `catalog_facets` para
+que el relleno las vuelva a calcular (`(R)` y `(RM)` cuentan como Remux y
+los códecs ya no aparecen como idiomas). La estructura no cambia: para volver
+a la 0.1.59 basta con `PRAGMA user_version = 4` sobre `catalog.db` con el
+servicio parado y restaurar `.prev`; para la 0.1.58, el script anterior.
+
 ### Informes de enlaces confirmados como caídos
 
 La retención de `history.db` borra por tandas los informes de un trabajo

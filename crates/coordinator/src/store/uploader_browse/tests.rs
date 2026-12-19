@@ -556,6 +556,36 @@ fn writer_changes_reach_the_filters() {
 }
 
 #[test]
+fn sources_and_languages_are_read_from_real_names() {
+    let src = |q: &str, name: &str| source_label(Some(q), name);
+    assert_eq!(
+        src("1080p (R)", "Serie 04x12 1080p (R) [spa, eng].mkv").as_deref(),
+        Some("Remux")
+    );
+    assert_eq!(
+        src("DV HDR10+ (RM)", "Film (RM) (h265).mkv").as_deref(),
+        Some("Remux")
+    );
+    assert_eq!(
+        src("1080p (3D)", "Film 1080p (3D).mkv").as_deref(),
+        Some("3D")
+    );
+    assert_eq!(src("1080p (IMAX)", "Film 1080p (IMAX).mkv"), None);
+    assert_eq!(
+        src("1080p", "Film.2020.1080p.WEB-DL.mkv").as_deref(),
+        Some("WEB-DL")
+    );
+    assert_eq!(src("720p", "Film.720p.mkv"), None);
+    assert_eq!(lang_list(Some("spa AC3 2ch")).as_deref(), Some(",spa,"));
+    assert_eq!(lang_list(Some("esp,tur")).as_deref(), Some(",spa,tur,"));
+    assert_eq!(lang_list(Some("aac")), None);
+    assert_eq!(
+        lang_list(Some("eng AAC 2ch, lat")).as_deref(),
+        Some(",eng,lat,")
+    );
+}
+
+#[test]
 fn preview_names_available_versions_only() {
     let store = catalog();
     assert_eq!(

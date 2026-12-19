@@ -21,6 +21,14 @@ use reborn_protocol::{
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use std::collections::HashMap;
 
+/// Clears the facets so the background fill computes them again (after
+/// a change in how sources or languages are read).
+pub(super) const RECOMPUTE: &str = "
+DELETE FROM cat.catalog_facets;
+DELETE FROM cat.catalog_facets_dirty;
+UPDATE cat.catalog_facets_progress SET last_id = NULL, ready = 0;
+";
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE cat.catalog_facets (
     nzb_id TEXT PRIMARY KEY,
@@ -133,55 +141,55 @@ fn lang_code(lang: &str) -> String {
     .into()
 }
 
-/// `,spa,eng,` from `esp, ENG` (so `LIKE '%,spa,%'` finds one language).
+/// Audio codecs that some catalogue rows list next to the languages.
+const NOT_LANGUAGES: &[&str] = &[
+    "aac", "ac3", "dd", "ddp", "dts", "mp2", "mp3", "pcm", "und", "mul", "unk", "xx",
+];
+
+/// `,spa,eng,` from `esp, ENG` (so `LIKE '%,spa,%'` finds one language);
+/// codecs, channel counts and other words are skipped.
 fn lang_list(list: Option<&str>) -> Option<String> {
     let mut langs: Vec<String> = vec![];
-    for lang in list?.split([',', '|', ' ', '/']).map(lang_code) {
-        if !lang.is_empty() && lang != "und" && !langs.contains(&lang) {
+    for lang in list?.split([',', '|', ' ', '/', ';']).map(lang_code) {
+        let word = (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase());
+        if word && !NOT_LANGUAGES.contains(&lang.as_str()) && !langs.contains(&lang) {
             langs.push(lang);
         }
     }
     (!langs.is_empty()).then(|| format!(",{},", langs.join(",")))
 }
 
-/// Where a version comes from, read from its quality tag and file name
-/// (`Remux`, `BluRay`, `WEB-DL`, `WEBRip`, `WEB`, `HDTV`, `DVD`); else the
-/// catalogue's other qualifier when it is a short word (`(3D)`, `(IMAX)`).
-fn source_label(extra: Option<&str>, quality: Option<&str>, name: &str) -> Option<String> {
+/// Where a version comes from, read from its quality tag and file name:
+/// `Remux` (also Palantir's `(R)`/`(RM)`), `BluRay`, `WEB-DL`, `WEBRip`,
+/// `WEB`, `HDTV`, `DVD` or `3D`. Other qualifiers (`(IMAX)`, sizes) are not
+/// sources.
+fn source_label(quality: Option<&str>, name: &str) -> Option<String> {
     let text = format!("{} {name}", quality.unwrap_or("")).to_ascii_lowercase();
     let tokens: Vec<&str> = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .filter(|t| !t.is_empty())
         .collect();
     let has = |t: &str| tokens.contains(&t);
-    let found = if text.contains("remux") {
-        Some("Remux")
+    let found = if text.contains("remux") || text.contains("(r)") || text.contains("(rm)") {
+        "Remux"
     } else if has("bluray") || has("blu-ray") || has("bdrip") || has("brrip") || has("bd") {
-        Some("BluRay")
+        "BluRay"
     } else if has("web-dl") || has("webdl") {
-        Some("WEB-DL")
+        "WEB-DL"
     } else if has("webrip") || has("web-rip") {
-        Some("WEBRip")
+        "WEBRip"
     } else if has("web") {
-        Some("WEB")
+        "WEB"
     } else if has("hdtv") {
-        Some("HDTV")
+        "HDTV"
     } else if has("dvdrip") || has("dvd") || has("dvd5") || has("dvd9") {
-        Some("DVD")
+        "DVD"
+    } else if text.contains("(3d)") || has("3d") {
+        "3D"
     } else {
-        None
+        return None;
     };
-    found.map(str::to_string).or_else(|| {
-        extra
-            .map(str::trim)
-            .filter(|e| {
-                !e.is_empty()
-                    && e.len() <= 12
-                    && !e.ends_with('p')
-                    && !e.chars().all(|c| c.is_ascii_digit() || c == 'p')
-            })
-            .map(str::to_string)
-    })
+    Some(found.into())
 }
 
 /// Facets of `nzb_ids` read on `c`: the largest identified file of each.
@@ -247,7 +255,7 @@ fn compute(c: &Connection, nzb_ids: &[String]) -> Result<Vec<Facet>, StoreError>
             title_id,
             season,
             resolution: attrs.resolution,
-            source: source_label(attrs.quality_extra.as_deref(), quality.as_deref(), &name),
+            source: source_label(quality.as_deref(), &name),
             hdr: attrs.hdr,
             video: attrs.video.as_deref().map(video_label),
             audio_langs: lang_list(audio.as_deref()),

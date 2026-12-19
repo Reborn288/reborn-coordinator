@@ -341,7 +341,7 @@ mod tests {
             assert_eq!(
                 c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                4
+                5
             );
             c.execute_batch(&rollback).unwrap();
             assert_eq!(
