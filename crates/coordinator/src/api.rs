@@ -79,6 +79,8 @@ pub struct AppState {
     pub replica_wake: Arc<tokio::sync::Notify>,
     /// Signed self-updater for the coordinator binary (+ embedded admin panel).
     pub updater: Arc<reborn_updater::Updater>,
+    /// The uploaders' «Catálogo» tab: preview key, caches and limits.
+    pub(crate) uploader_catalog: crate::uploader_catalog::UploaderCatalog,
 }
 
 pub type Shared = Arc<AppState>;
@@ -167,7 +169,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 // ───────────── errors ─────────────
 
-pub struct ApiError(StatusCode, &'static str, String);
+pub struct ApiError(
+    pub(crate) StatusCode,
+    pub(crate) &'static str,
+    pub(crate) String,
+);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -216,7 +222,7 @@ impl From<StoreError> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 fn bad(m: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, "invalid", m.into())
@@ -313,6 +319,10 @@ async fn worker_guard(State(st): State<Shared>, mut req: Request<Body>, next: Ne
         "/profile",
         "/catalog-versions",
         "/local-publication-status",
+        "/catalog-browse",
+        "/catalog-facets",
+        "/catalog-title-versions",
+        "/catalog-preview",
     ]
     .iter()
     .any(|suffix| path.ends_with(suffix));
@@ -1163,26 +1173,8 @@ async fn download_nzb(State(st): State<Shared>, Path(id): Path<String>) -> ApiRe
 
 /// The stored NZB `id` as plain XML, ready to download.
 async fn nzb_response(st: &Shared, id: String) -> ApiResult<Response> {
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-        || id.len() > 64
-    {
-        return Err(StoreError::NotFound.into());
-    }
-    let dir = st.cfg.nzb_dir.clone();
     let name = format!("{id}.nzb");
-    let path = st.store.run(move |s| s.nzb_path(&dir, &id)).await?;
-    let stored = tokio::fs::read(&path)
-        .await
-        .map_err(|_| ApiError::from(StoreError::NotFound))?;
-    // Stored compressed (zstd); clients always get plain XML.
-    let bytes = tokio::task::spawn_blocking(move || {
-        crate::nzb_storage::decode(&stored, proto::MAX_NZB_BYTES)
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string()))?;
+    let bytes = stored_nzb(st, id).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-nzb".to_string()),
@@ -1194,6 +1186,30 @@ async fn nzb_response(st: &Shared, id: String) -> ApiResult<Response> {
         bytes,
     )
         .into_response())
+}
+
+/// The plain XML of the stored NZB `id`.
+pub(crate) async fn stored_nzb(st: &Shared, id: String) -> ApiResult<Vec<u8>> {
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+        || id.len() > 64
+    {
+        return Err(StoreError::NotFound.into());
+    }
+    let dir = st.cfg.nzb_dir.clone();
+    let path = st.store.run(move |s| s.nzb_path(&dir, &id)).await?;
+    let stored = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::from(StoreError::NotFound))?;
+    // Stored compressed (zstd); clients always get plain XML.
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::nzb_storage::decode(&stored, proto::MAX_NZB_BYTES)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string()))?;
+    Ok(bytes)
 }
 
 async fn import_nzb(State(st): State<Shared>, body: String) -> ApiResult<Json<serde_json::Value>> {
@@ -2348,6 +2364,23 @@ pub fn router(state: Shared) -> Router {
             "/local-publication-status",
             post(uploader_publication_status).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/catalog-browse",
+            post(crate::uploader_catalog::catalog_browse).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/catalog-facets",
+            post(crate::uploader_catalog::catalog_facets).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/catalog-title-versions",
+            post(crate::uploader_catalog::catalog_title_versions)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/catalog-preview",
+            post(crate::uploader_catalog::catalog_preview).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))
@@ -2497,6 +2530,7 @@ pub fn state_with_tmdb(
             .ok()
             .map(Arc::new),
         community: tokio::sync::Mutex::new(None),
+        uploader_catalog: Default::default(),
         tmdb: crate::tmdb::TmdbClient::new(tmdb)
             .map_err(|e| tracing::error!(error = %e, "TMDB client unavailable"))
             .ok()

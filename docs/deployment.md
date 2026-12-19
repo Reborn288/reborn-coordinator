@@ -220,6 +220,30 @@ Si la release ya está disponible para el autoactualizador, desactívalo
 antes de arrancar la 0.1.55 mediante `REBORN_COORDINATOR_AUTO_UPDATE=false`
 en la configuración del servicio para evitar que vuelva a instalarla.
 
+### Filtros del catálogo para uploaders
+
+La 0.1.59 actualiza `catalog.db` de la versión 3 a la 4 y crea la tabla
+`catalog_facets` vacía, con una fila por versión (NZB) con su resolución,
+fuente, HDR, códecs, idiomas, tamaño y estado. Tras el índice de búsqueda,
+el coordinador la rellena en tandas de 500 versiones con pausas de 300 ms y
+luego mantiene al día cada 10 s lo que cambie en el catálogo. Un reinicio
+reanuda el relleno. Mientras dura, la pestaña «Catálogo» de la app avisa de
+que los filtros de calidad aún no incluyen todo. Con una copia de la base
+real (282.000 versiones) el relleno completo tarda unos 9 s en un SSD.
+
+Para volver a 0.1.58, con el servicio parado, ejecuta
+`deploy/vps/rollback-uploader-catalog.sql` sobre `catalog.db` (borra las
+tres tablas y devuelve el catálogo a la versión 3) y restaura `.prev`:
+
+```sh
+/opt/reborn/bin/reborn-coordinator.prev --version
+systemctl stop reborn-coordinator
+runuser -u reborn -- sqlite3 -bail /hdd/reborn/catalog.db < rollback-uploader-catalog.sql &&
+  cp -a /opt/reborn/bin/reborn-coordinator.prev /opt/reborn/bin/reborn-coordinator &&
+  systemctl start reborn-coordinator
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
 ### Informes de enlaces confirmados como caídos
 
 La retención de `history.db` borra por tandas los informes de un trabajo

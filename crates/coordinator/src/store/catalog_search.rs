@@ -273,13 +273,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("coordinator.db");
         let catalog = dir.path().join("catalog.db");
-        let rollback = include_str!("../../../../deploy/vps/rollback-catalog-search.sql");
+        // Newest first, as on the VPS: the uploaders' filters, then the search index.
+        let rollback = [
+            include_str!("../../../../deploy/vps/rollback-uploader-catalog.sql"),
+            include_str!("../../../../deploy/vps/rollback-catalog-search.sql"),
+        ]
+        .concat();
         let open = || Store::open(&legacy, QueueSettings::default()).unwrap();
         drop(open());
         {
             // Seed rows in a v2 catalog, without a writer or its FTS triggers.
             let c = Connection::open(&catalog).unwrap();
-            c.execute_batch(rollback).unwrap();
+            c.execute_batch(&rollback).unwrap();
             seed(&c, 1, "archive.matrix", None);
             seed(&c, 2, "second.matrix", None);
             seed(&c, 3, "delete.matrix", None);
@@ -336,9 +341,9 @@ mod tests {
             assert_eq!(
                 c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                3
+                4
             );
-            c.execute_batch(rollback).unwrap();
+            c.execute_batch(&rollback).unwrap();
             assert_eq!(
                 c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),

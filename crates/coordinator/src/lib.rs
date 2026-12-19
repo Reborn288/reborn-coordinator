@@ -17,6 +17,7 @@ pub mod stats_report;
 pub mod store;
 pub mod telegram;
 pub mod tmdb;
+pub mod uploader_catalog;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,7 +93,51 @@ pub fn spawn_slim(store: store::Store) -> tokio::task::JoinHandle<()> {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        catalog_facets(&store, FACETS_STEP, Duration::from_millis(300)).await;
     })
+}
+
+/// NZBs per step of the uploaders' catalogue filters (see
+/// `store::uploader_browse`): small, as each reads its files.
+pub const FACETS_STEP: i64 = 500;
+
+/// Fills the filter rows of the uploaders' «Catálogo» tab, then keeps them
+/// current: NZBs whose files changed are recomputed every few seconds.
+/// Never returns.
+pub async fn catalog_facets(store: &store::Store, step: i64, pause: Duration) {
+    let mut indexed = 0;
+    loop {
+        match store.run(move |s| s.fill_catalog_facets_step(step)).await {
+            Ok(Some(n)) => indexed += n,
+            Ok(None) => {
+                if indexed > 0 {
+                    tracing::info!(indexed, "uploader catalogue filters ready");
+                }
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "uploader catalogue filters batch failed");
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+        }
+        // Changes made meanwhile, so a long backfill does not leave them stale.
+        if let Err(e) = store.run(move |s| s.refresh_catalog_facets(step)).await {
+            tracing::warn!(error = %e, "uploader catalogue filters refresh failed");
+        }
+        tokio::time::sleep(pause).await;
+    }
+    loop {
+        match store.run(move |s| s.refresh_catalog_facets(step)).await {
+            Ok(n) if n as i64 >= step => {
+                tokio::time::sleep(pause).await;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "uploader catalogue filters refresh failed"),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 /// Removes the debrid adverts already in the catalog and requeues their

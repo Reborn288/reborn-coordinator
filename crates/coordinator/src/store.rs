@@ -860,6 +860,7 @@ mod spools;
 mod tmdb;
 mod upload_speed;
 mod uploader;
+mod uploader_browse;
 mod uploaders;
 pub use api_keys::{
     API_KEY_MAX_PER_MINUTE, API_KEY_USAGE_RETENTION_DAYS, ApiKey, ApiKeyInput, ApiKeyUsage,

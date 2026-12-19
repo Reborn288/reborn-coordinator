@@ -87,6 +87,9 @@ pub const UPGRADES: &[(&str, &str)] = &[
             SELECT 'catalog_events', COALESCE(MAX(id), 0) FROM cat.catalog_events_old;",
     ),
     ("cat", super::catalog_search::SCHEMA),
+    // 4. Filter rows of the uploaders' «Catálogo» tab (see `uploader_browse`),
+    //    filled in the background.
+    ("cat", super::uploader_browse::SCHEMA),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {
@@ -440,6 +443,7 @@ pub(crate) fn create_triggers(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(sql)?;
     }
     conn.execute_batch(super::catalog_search::TRIGGERS)?;
+    conn.execute_batch(super::uploader_browse::TRIGGERS)?;
     Ok(())
 }
 

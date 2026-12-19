@@ -82,7 +82,6 @@ async fn worker_with(
         tls: false,
         username: Some("user".into()),
         max_connections: 2,
-        usage_percent: 100,
         newsgroups: vec!["alt.binaries.test".into()],
         segment_size: ByteSize(100_000),
         ca_pem: None,
@@ -105,6 +104,7 @@ async fn worker_with(
         policy: NetPolicy::LOCAL_TESTING,
         retry_base: Duration::from_millis(10),
         schedule_tick: Duration::from_millis(100),
+        ..Default::default()
     };
     let enr = c
         .store
