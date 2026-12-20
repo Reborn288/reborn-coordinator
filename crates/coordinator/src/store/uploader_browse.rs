@@ -771,10 +771,27 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match search.parse::<i64>() {
-                Ok(id) if id > 0 => {
-                    title_parts.push("t.title_id = ?".into());
+            let imdb = search
+                .strip_prefix("tt")
+                .or_else(|| search.strip_prefix("TT"))
+                .filter(|d| (1..=10).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()));
+            match (imdb, search.parse::<i64>()) {
+                // an IMDb id: the titles of the files that carry it
+                (Some(digits), _) => {
+                    title_parts.push(
+                        "t.title_id IN (
+                             SELECT CASE WHEN tmdb_id IS NOT NULL THEN tmdb_id ELSE -tvdb_id END
+                             FROM cat.catalog_files
+                             WHERE imdb_id = ? AND (tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL))"
+                            .into(),
+                    );
+                    title_params.push(Value::Text(format!("tt{digits}")));
+                }
+                // a TMDB id, or a title that is a number («1917», «300»)
+                (None, Ok(id)) if id > 0 => {
+                    title_parts.push("(t.title_id = ? OR t.title LIKE ? ESCAPE '\\')".into());
                     title_params.push(Value::Integer(id));
+                    title_params.push(Value::Text(format!("%{}%", like_escape(search))));
                 }
                 _ => {
                     title_parts.push("t.title LIKE ? ESCAPE '\\'".into());

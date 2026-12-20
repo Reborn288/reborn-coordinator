@@ -335,6 +335,34 @@ fn title_filters_sorting_and_pages() {
         },
     );
     assert_eq!(titles(&by_id), ["Blade Runner"]);
+    // an IMDb id finds the title of the files that carry it
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE catalog_files SET imdb_id = 'tt0078748' WHERE tmdb_id = 1",
+            [],
+        )
+        .unwrap();
+    for q in ["tt0078748", "TT0078748"] {
+        let by_imdb = browse(
+            &store,
+            CatalogBrowseRequest {
+                search: Some(q.into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(titles(&by_imdb), ["Alien"], "{q}");
+    }
+    let unknown = browse(
+        &store,
+        CatalogBrowseRequest {
+            search: Some("tt0000001".into()),
+            ..Default::default()
+        },
+    );
+    assert!(unknown.titles.is_empty());
     let single = browse(
         &store,
         CatalogBrowseRequest {
