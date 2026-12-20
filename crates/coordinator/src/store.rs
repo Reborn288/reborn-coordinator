@@ -2764,8 +2764,8 @@ impl Store {
     /// [`KEY_DISPATCH_MIX`]) the kind whose turn it is goes first, then the
     /// other one and jobs not identified yet, so no worker waits while there
     /// is work (a higher manual priority still goes first, whatever its
-    /// kind); within a kind by priority, then oldest release
-    /// (`dispatch_date`), season, episode and age. With the mix off: priority
+    /// kind); within a kind by priority, then newest release
+    /// (`dispatch_date`, undated last), season, episode and age. With the mix off: priority
     /// and age. One query per state and kind so SQLite walks an index in
     /// order and stops at the first match instead of sorting every pending
     /// job.
@@ -2832,7 +2832,7 @@ impl Store {
                             "AND kind IS NULL",
                         ]
                     },
-                    "priority DESC, dispatch_date, season, episode, quality_rank, created_at",
+                    "priority DESC, dispatch_undated, dispatch_date DESC, season, episode, quality_rank, created_at",
                 )
             }
         };
@@ -5414,7 +5414,7 @@ mod repeated_flag_tests {
             .prepare(&format!(
                 "EXPLAIN QUERY PLAN SELECT id FROM jobs
                   WHERE state = 'pending' AND kind = 'series' AND repeated = 0 AND NOT {REPEATED}
-                  ORDER BY priority DESC, dispatch_date, season, episode, quality_rank, created_at LIMIT 1"
+                  ORDER BY priority DESC, dispatch_undated, dispatch_date DESC, season, episode, quality_rank, created_at LIMIT 1"
             ))
             .unwrap()
             .query_map([], |r| r.get::<_, String>(3))

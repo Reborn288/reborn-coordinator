@@ -104,6 +104,20 @@ pub const UPGRADES: &[(&str, &str)] = &[
             banned_at INTEGER NOT NULL
         ) WITHOUT ROWID;",
     ),
+    // 7. The queue hands out the newest release first (was oldest first);
+    //    jobs without a date (`9999-12-31`) still go last, so the dispatch
+    //    indexes order by `dispatch_undated` and then the date descending.
+    (
+        "main",
+        "ALTER TABLE main.jobs ADD COLUMN dispatch_undated INTEGER
+            GENERATED ALWAYS AS (dispatch_date = '9999-12-31') VIRTUAL;
+        DROP INDEX main.jobs_dispatch;
+        CREATE INDEX main.jobs_dispatch ON jobs(state, kind, priority DESC,
+            dispatch_undated, dispatch_date DESC, season, episode, quality_rank, created_at);
+        DROP INDEX main.jobs_dispatch_new;
+        CREATE INDEX main.jobs_dispatch_new ON jobs(state, kind, repeated, priority DESC,
+            dispatch_undated, dispatch_date DESC, season, episode, quality_rank, created_at);",
+    ),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {

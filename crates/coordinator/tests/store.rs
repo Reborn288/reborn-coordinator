@@ -1893,7 +1893,7 @@ fn catalog_db(path: &std::path::Path, films: &[(i64, &str, &str)], series: &[(i6
 }
 
 #[test]
-fn films_and_episodes_alternate_oldest_release_first() {
+fn films_and_episodes_alternate_newest_release_first() {
     use reborn_coordinator::media::Kind;
     let s = Store::open_in_memory(settings()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -1944,9 +1944,9 @@ fn films_and_episodes_alternate_oldest_release_first() {
     assert_eq!(
         order,
         [
-            "f2", "s11e1", "s11e2", "s11e3", "s11e4", "s11e5", //
-            "f1", "s11e6", "s10e1", "s10e2", "s10e3", "s10e4", //
-            "f3", "s10e5", "s10e6", // no more episodes: the film without a date
+            "f3", "s10e1", "s10e2", "s10e3", "s10e4", "s10e5", //
+            "f1", "s10e6", "s11e1", "s11e2", "s11e3", "s11e4", //
+            "f2", "s11e5", "s11e6", // no more episodes: the film without a date
             "f4",
         ]
     );
@@ -1977,7 +1977,7 @@ fn same_date_goes_1080p_first_then_best_to_worst_quality() {
         )
         .unwrap();
     }
-    // an older film still goes first, whatever its quality
+    // a newer film still goes first, whatever its quality
     s.import_typed(
         "2,https://hoster.example/old,0,SD,spa",
         Kind::Movie,
@@ -1987,7 +1987,7 @@ fn same_date_goes_1080p_first_then_best_to_worst_quality() {
     let catalog = dir.path().join("catalog.db");
     catalog_db(
         &catalog,
-        &[(1, "2001-01-01", "Drama"), (2, "1990-01-01", "Drama")],
+        &[(1, "2001-01-01", "Drama"), (2, "2010-01-01", "Drama")],
         &[],
     );
     s.import_catalog_meta(&catalog, T0).unwrap();
