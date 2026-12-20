@@ -93,6 +93,17 @@ pub const UPGRADES: &[(&str, &str)] = &[
     // 5. The same filter rows read again: `(R)` is a Remux and codecs are
     //    not audio languages.
     ("cat", super::uploader_browse::RECOMPUTE),
+    // 6. Hoster accounts found soft-banned by their worker (see
+    //    `Store::fail`): they get no more hoster jobs.
+    (
+        "main",
+        "CREATE TABLE main.banned_source_accounts (
+            account TEXT PRIMARY KEY,
+            worker_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            banned_at INTEGER NOT NULL
+        ) WITHOUT ROWID;",
+    ),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {

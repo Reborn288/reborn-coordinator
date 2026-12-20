@@ -2777,12 +2777,6 @@ impl Store {
         fresh_checkpoint: bool,
         now: i64,
     ) -> Result<Option<(String, String, i64)>, StoreError> {
-        let compatible_source = match (supports_nzb_source, supports_hoster_source) {
-            (true, true) => "",
-            (false, true) => "AND normalized_link NOT LIKE 'https://nzbindex.com/download/%'",
-            (true, false) => "AND normalized_link LIKE 'https://nzbindex.com/download/%'",
-            (false, false) => return Ok(None),
-        };
         let source_account: Option<String> = tx
             .query_row(
                 "SELECT source_account FROM workers WHERE id = ?1",
@@ -2792,6 +2786,21 @@ impl Store {
             .optional()?
             .flatten();
         let account = account_key(source_account.as_deref(), worker_id);
+        // A soft-banned hoster account gets NZB jobs only.
+        let supports_hoster_source = supports_hoster_source && {
+            let banned: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM banned_source_accounts WHERE account = ?1)",
+                [&account],
+                |r| r.get(0),
+            )?;
+            !banned
+        };
+        let compatible_source = match (supports_nzb_source, supports_hoster_source) {
+            (true, true) => "",
+            (false, true) => "AND normalized_link NOT LIKE 'https://nzbindex.com/download/%'",
+            (true, false) => "AND normalized_link LIKE 'https://nzbindex.com/download/%'",
+            (false, false) => return Ok(None),
+        };
         let setting = |key: &str| -> Result<Option<String>, StoreError> {
             Ok(tx
                 .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
@@ -4102,6 +4111,51 @@ impl Store {
             "UPDATE assignments SET state = 'failed', ended_at = ?2 WHERE id = ?1",
             params![req.assignment_id, now],
         )?;
+        if req.source_banned {
+            // The worker's hoster account is soft-banned (AllDebrid refused a
+            // known-good magnet): the link was never really checked. The
+            // account gets no more hoster jobs, its "link down" reports stop
+            // counting towards giving a link up (they stay until retention
+            // removes them: deleting them here would scan the whole table),
+            // and the job goes back with its attempt.
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT source_account FROM workers WHERE id = ?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let account = account_key(
+                req.source_account.as_deref().or(stored.as_deref()),
+                worker_id,
+            );
+            tx.execute(
+                "INSERT INTO banned_source_accounts (account, worker_id, reason, banned_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (account) DO UPDATE
+                 SET worker_id = excluded.worker_id, reason = excluded.reason",
+                params![account, worker_id, err, now],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET attempts = MAX(attempts - 1, 0),
+                    state = CASE WHEN attempts - 1 <= 0 THEN 'pending' ELSE 'retrying' END,
+                    last_error = ?3, worker_id = NULL, updated_at = ?2, not_before = 0
+                 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![job, now, err],
+            )?;
+            Self::event(
+                &tx,
+                now,
+                Some(&job),
+                Some(worker_id),
+                "source_banned",
+                Some(&format!("{account}: {err}")),
+            );
+            tx.commit()?;
+            tracing::warn!(worker = %worker_id, %account, "hoster account soft-banned: no more hoster jobs for it");
+            return Ok(());
+        }
         // A worker-reported delay marks a hoster link reported down. Each
         // report is recorded per account (anonymous fingerprint): the link is
         // re-checked later by a different account, and given up once
@@ -4144,7 +4198,8 @@ impl Store {
             )?;
             let (accounts, workers): (i64, i64) = tx.query_row(
                 "SELECT COUNT(DISTINCT account), COUNT(DISTINCT worker_id)
-                 FROM job_unavailable_reports WHERE job_id = ?1",
+                 FROM job_unavailable_reports WHERE job_id = ?1
+                   AND account NOT IN (SELECT account FROM banned_source_accounts)",
                 [&job],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;

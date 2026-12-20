@@ -625,6 +625,7 @@ async fn complete(
             retry_after_secs: Some(crate::store::UNAVAILABLE_RECHECK_SECS),
             source_account: None,
             release: false,
+            source_banned: false,
         };
         st.store.run(move |s| s.fail(&id, &fail, n)).await?;
         return Ok(Json(serde_json::json!({ "nzb_id": null, "rejected": why })));

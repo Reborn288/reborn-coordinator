@@ -245,6 +245,7 @@ fn deletes_clean_up_what_other_files_held() {
             retry_after_secs: Some(60),
             source_account: None,
             release: false,
+            source_banned: false,
         },
         t + 3,
     )

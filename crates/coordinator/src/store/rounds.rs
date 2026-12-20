@@ -133,6 +133,7 @@ mod tests {
                 retry_after_secs: None,
                 source_account: None,
                 release: false,
+                source_banned: false,
             },
             now,
         )

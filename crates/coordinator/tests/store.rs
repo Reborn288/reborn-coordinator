@@ -276,6 +276,7 @@ fn claim_resumes_the_workers_active_assignment() {
                 retry_after_secs: None,
                 source_account: None,
                 release: false,
+                source_banned: false,
             },
             T0 + 11
         ),
@@ -342,6 +343,7 @@ fn attempts_are_bounded_and_failures_recorded() {
                 retry_after_secs: None,
                 source_account: None,
                 release: false,
+                source_banned: false,
             },
             T0 + i,
         )
@@ -1140,6 +1142,7 @@ fn fail_down(s: &Store, w: &str, a: reborn_protocol::Assignment, account: Option
             retry_after_secs: Some(6 * 60 * 60),
             source_account: account.map(str::to_owned),
             release: false,
+            source_banned: false,
         },
         now,
     )
@@ -1201,6 +1204,7 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
             retry_after_secs: None,
             source_account: None,
             release: false,
+            source_banned: false,
         },
         T0 + 3,
     )
@@ -1244,6 +1248,128 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
     assert_eq!(j.state, "pending");
     assert_eq!(j.not_before, 0);
     assert!(s.claim(w1, t + 3).unwrap().is_some(), "reports cleared");
+}
+
+#[test]
+fn a_soft_banned_account_gets_no_hoster_jobs_and_its_reports_stop_counting() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("coordinator.db");
+    let s = Store::open(&db, settings()).unwrap();
+    let side = split::connect(&db).unwrap();
+    s.import_links(
+        "https://hoster.example/dead\nhttps://hoster.example/live\nhttps://nzbindex.com/download/123/x.nzb",
+        0,
+        T0,
+    )
+    .unwrap();
+    // one more account than needed to give a link up; the first gets banned
+    let accounts: Vec<String> = (1..=UNAVAILABLE_CONFIRMATIONS + 1).map(acc).collect();
+    let workers: Vec<String> = accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (w, _) = worker(&s, &format!("w{i}"));
+            s.set_worker_source_account(&w, Some(a)).unwrap();
+            w
+        })
+        .collect();
+    let banned = &workers[0];
+
+    // the first account reports the dead link down…
+    let a = s.claim(banned, T0).unwrap().unwrap().assignment;
+    assert!(a.link.ends_with("/dead"));
+    let dead = a.job_id.clone();
+    fail_down(&s, banned, a, Some(&accounts[0]), T0 + 1);
+
+    // …then its next dead link turns out to be its account
+    let b = s.claim(banned, T0 + 2).unwrap().unwrap().assignment;
+    assert!(b.link.ends_with("/live"));
+    let live = b.job_id.clone();
+    s.fail(
+        banned,
+        &FailRequest {
+            assignment_id: b.assignment_id,
+            lease_token: b.lease_token,
+            error: "AllDebrid account banned (known-good magnet refused: AUTH_USER_BANNED)".into(),
+            retryable: true,
+            retry_after_secs: None,
+            source_account: Some(accounts[0].clone()),
+            release: false,
+            source_banned: true,
+        },
+        T0 + 3,
+    )
+    .unwrap();
+    let j = s.job(&live).unwrap();
+    assert_eq!(j.state, "pending", "back with its attempt: {j:?}");
+    assert_eq!(j.attempts, 0);
+    assert_eq!(j.not_before, 0, "no wait: the link was never checked");
+    let row: (String, String) = side
+        .query_row(
+            "SELECT account, worker_id FROM banned_source_accounts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (format!("ad:{}", accounts[0]), banned.clone()));
+
+    // no more hoster jobs for that account, on any of its workers; NZB jobs go on
+    assert!(s.claim(banned, T0 + 4).unwrap().is_none());
+    let (again, _) = worker(&s, "same-account");
+    s.set_worker_source_account(&again, Some(&accounts[0]))
+        .unwrap();
+    assert!(s.claim(&again, T0 + 4).unwrap().is_none());
+    let n = s
+        .claim_with_sources(banned, T0 + 5, true, true)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    assert!(n.link.contains("nzbindex.com"), "{}", n.link);
+
+    // other accounts still get hoster jobs
+    let c = s.claim(&workers[1], T0 + 6).unwrap().unwrap().assignment;
+    assert_eq!(c.job_id, live);
+    s.fail(
+        &workers[1],
+        &FailRequest {
+            assignment_id: c.assignment_id,
+            lease_token: c.lease_token,
+            error: "done with it".into(),
+            retryable: false,
+            retry_after_secs: None,
+            source_account: None,
+            release: false,
+            source_banned: false,
+        },
+        T0 + 7,
+    )
+    .unwrap();
+
+    // the banned account's report does not count: as many other accounts as
+    // needed, minus one, do not give the link up…
+    let mut t = T0 + 1 + RECHECK + 1;
+    for (i, w) in workers
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(UNAVAILABLE_CONFIRMATIONS as usize - 1)
+    {
+        let d = s.claim(w, t).unwrap().unwrap().assignment;
+        assert_eq!(d.job_id, dead);
+        fail_down(&s, w, d, Some(&accounts[i]), t + 1);
+        assert_eq!(
+            s.job(&dead).unwrap().state,
+            "retrying",
+            "{} accounts",
+            i + 1
+        );
+        t += 1 + RECHECK + 1;
+    }
+    // …the next one does
+    let last = workers.len() - 1;
+    let d = s.claim(&workers[last], t).unwrap().unwrap().assignment;
+    fail_down(&s, &workers[last], d, Some(&accounts[last]), t + 1);
+    assert_eq!(s.job(&dead).unwrap().state, "failed");
 }
 
 #[test]
@@ -1326,6 +1452,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             retry_after_secs: Some(365 * 24 * 60 * 60),
             source_account: None,
             release: false,
+            source_banned: false,
         },
         T0 + 1,
     )
@@ -1356,6 +1483,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             retry_after_secs: None,
             source_account: None,
             release: false,
+            source_banned: false,
         },
         T0 + 2 + MAX_RETRY_AFTER_SECS as i64,
     )
@@ -1385,6 +1513,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             retry_after_secs: Some(6 * 60 * 60),
             source_account: None,
             release: false,
+            source_banned: false,
         },
         T0 + 5 + MAX_RETRY_AFTER_SECS as i64,
     )
@@ -1444,6 +1573,7 @@ fn migration_adds_not_before_to_an_existing_database() {
             retry_after_secs: Some(60),
             source_account: None,
             release: false,
+            source_banned: false,
         },
         5,
     )
@@ -1619,6 +1749,7 @@ fn release_requeues_without_spending_an_attempt() {
                 retry_after_secs: None,
                 source_account: None,
                 release: false,
+                source_banned: false,
             },
             T0 + t,
         )
@@ -1636,6 +1767,7 @@ fn release_requeues_without_spending_an_attempt() {
             retry_after_secs: None,
             source_account: None,
             release: true,
+            source_banned: false,
         },
         T0 + 6,
     )
@@ -1662,6 +1794,7 @@ fn release_requeues_without_spending_an_attempt() {
             retry_after_secs: None,
             source_account: None,
             release: true,
+            source_banned: false,
         },
         T0 + 1,
     )
@@ -1983,6 +2116,7 @@ fn films_marked_down_go_back_to_the_queue() {
                     retry_after_secs: None,
                     source_account: None,
                     release: false,
+                    source_banned: false,
                 },
                 now,
             )
