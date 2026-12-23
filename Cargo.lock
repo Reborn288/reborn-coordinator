@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-coordinator"
-version = "0.1.64"
+version = "0.1.65"
 dependencies = [
  "axum",
  "data-encoding",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-coordinator-release"
-version = "0.1.64"
+version = "0.1.65"
 dependencies = [
  "data-encoding",
  "reborn-updater",
