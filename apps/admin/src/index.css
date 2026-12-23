@@ -1,12 +1,35 @@
 @import "tailwindcss";
-@custom-variant dark (@media (prefers-color-scheme: dark));
+@custom-variant dark (&:where(:root:not([data-theme="light"]) *));
 
 /*
  * Design tokens of the admin panel. Components use these names
  * (bg-surface, text-muted, border-line, bg-accent…) instead of raw palette
- * colours, so light and dark mode change in one place.
+ * colours, so light and dark mode change in one place. Dark is the default,
+ * whatever the system uses; the light one is chosen in the panel (lib/theme).
  */
 :root {
+  --bg: oklch(16% 0.012 260);
+  --surface: oklch(20% 0.014 260);
+  --surface-2: oklch(24% 0.016 260);
+  --line: oklch(30% 0.016 260);
+  --fg: oklch(94% 0.005 260);
+  --muted: oklch(70% 0.015 260);
+  --accent: oklch(68% 0.15 255);
+  --accent-fg: oklch(16% 0.02 260);
+  --accent-soft: oklch(30% 0.06 255);
+  --good: oklch(74% 0.14 155);
+  --good-soft: oklch(28% 0.05 155);
+  --warn: oklch(80% 0.13 80);
+  --warn-soft: oklch(30% 0.05 80);
+  --bad: oklch(72% 0.16 25);
+  --bad-soft: oklch(30% 0.06 25);
+  --info: oklch(74% 0.12 250);
+  --info-soft: oklch(29% 0.05 250);
+  --poster: oklch(27% 0.015 260);
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
   --bg: oklch(98.4% 0.003 250);
   --surface: oklch(100% 0 0);
   --surface-2: oklch(96.6% 0.005 250);
@@ -26,30 +49,6 @@
   --info-soft: oklch(95.5% 0.03 250);
   --poster: oklch(92% 0.01 260);
   color-scheme: light;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: oklch(16% 0.012 260);
-    --surface: oklch(20% 0.014 260);
-    --surface-2: oklch(24% 0.016 260);
-    --line: oklch(30% 0.016 260);
-    --fg: oklch(94% 0.005 260);
-    --muted: oklch(70% 0.015 260);
-    --accent: oklch(68% 0.15 255);
-    --accent-fg: oklch(16% 0.02 260);
-    --accent-soft: oklch(30% 0.06 255);
-    --good: oklch(74% 0.14 155);
-    --good-soft: oklch(28% 0.05 155);
-    --warn: oklch(80% 0.13 80);
-    --warn-soft: oklch(30% 0.05 80);
-    --bad: oklch(72% 0.16 25);
-    --bad-soft: oklch(30% 0.06 25);
-    --info: oklch(74% 0.12 250);
-    --info-soft: oklch(29% 0.05 250);
-    --poster: oklch(27% 0.015 260);
-    color-scheme: dark;
-  }
 }
 
 @theme inline {

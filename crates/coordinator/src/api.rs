@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE: &str = "reborn_session";
-pub const SESSION_TTL: i64 = 12 * 3600;
+/// Browsers keep a cookie 400 days at most. Every visit starts it over, so a
+/// session in use only ends by logging out or changing the password.
+pub const SESSION_TTL: i64 = 400 * 86_400;
 /// How long a computed community view is reused for every requester: the
 /// coordinator does the work at most once per period, whatever the number
 /// of collaborators looking at it.
@@ -75,6 +77,8 @@ pub struct AppState {
     pub tmdb: Option<Arc<crate::tmdb::TmdbClient>>,
     /// Wakes the TMDB filler (new links, new key).
     pub tmdb_wake: Arc<tokio::sync::Notify>,
+    /// The Telegram summary's options changed.
+    stats_wake: Arc<tokio::sync::Notify>,
     /// Wakes the replica verifier (new NZB, new account, check-now).
     pub replica_wake: Arc<tokio::sync::Notify>,
     /// Signed self-updater for the coordinator binary (+ embedded admin panel).
@@ -387,7 +391,8 @@ async fn admin_guard(State(st): State<Shared>, req: Request<Body>, next: Next) -
         return ApiError::from(StoreError::Unauthorized).into_response();
     };
     let n = now();
-    let csrf = match st.store.run(move |s| s.session_csrf(&token, n)).await {
+    let key = st.cfg.admin_password_hash;
+    let csrf = match st.store.run(move |s| s.session_csrf(&token, &key, n)).await {
         Ok(c) => c,
         Err(e) => return ApiError::from(e).into_response(),
     };
@@ -722,6 +727,19 @@ async fn network_overview(State(st): State<Shared>) -> ApiResult<Json<proto::Net
     ))
 }
 
+/// Progress of a manual upload (they have no assignment to report on).
+async fn live_upload(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+    Json(r): Json<crate::store::LiveUploadReport>,
+) -> ApiResult<StatusCode> {
+    let n = now();
+    st.store
+        .run(move |s| s.report_live_upload(&id, &r, n))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The nick this worker shows to other collaborators (empty = none).
 async fn profile(
     State(st): State<Shared>,
@@ -808,10 +826,17 @@ async fn login(
         return Err(StoreError::Unauthorized.into());
     }
     let n = now();
+    let key = st.cfg.admin_password_hash;
     let (token, csrf) = st
         .store
-        .run(move |s| s.create_session(SESSION_TTL, n))
+        .run(move |s| s.create_session(&key, SESSION_TTL, n))
         .await?;
+    Ok(session_response(&st, &token, &csrf))
+}
+
+/// The CSRF token for the panel, and the session cookie for another
+/// [`SESSION_TTL`].
+fn session_response(st: &Shared, token: &str, csrf: &str) -> Response {
     let secure = if st.cfg.secure_cookies {
         "; Secure"
     } else {
@@ -821,14 +846,16 @@ async fn login(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}{secure}"
     );
     let mut r = Json(serde_json::json!({ "csrf": csrf })).into_response();
-    r.headers_mut()
-        .insert(header::SET_COOKIE, HeaderValue::from_str(&c).unwrap());
-    Ok(r)
+    if let Ok(c) = HeaderValue::from_str(&c) {
+        r.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    r
 }
 
 async fn logout(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
     if let Some(t) = cookie(&headers, SESSION_COOKIE) {
-        st.store.run(move |s| s.delete_session(&t)).await?;
+        let key = st.cfg.admin_password_hash;
+        st.store.run(move |s| s.delete_session(&t, &key)).await?;
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(
@@ -838,14 +865,19 @@ async fn logout(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Respo
     Ok(r)
 }
 
-async fn session(
-    State(st): State<Shared>,
-    headers: HeaderMap,
-) -> ApiResult<Json<serde_json::Value>> {
+/// Asked by the panel every time it opens: renews the session.
+async fn session(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
     let t = cookie(&headers, SESSION_COOKIE).ok_or(StoreError::Unauthorized)?;
-    let n = now();
-    let csrf = st.store.run(move |s| s.session_csrf(&t, n)).await?;
-    Ok(Json(serde_json::json!({ "csrf": csrf })))
+    let (n, key, token) = (now(), st.cfg.admin_password_hash, t.clone());
+    let csrf = st
+        .store
+        .run(move |s| {
+            let csrf = s.session_csrf(&token, &key, n)?;
+            s.renew_session(&token, &key, SESSION_TTL, n)?;
+            Ok(csrf)
+        })
+        .await?;
+    Ok(session_response(&st, &t, &csrf))
 }
 
 #[derive(Deserialize)]
@@ -1052,8 +1084,13 @@ async fn list_workers(State(st): State<Shared>) -> ApiResult<Json<serde_json::Va
             )?;
             let views = workers
                 .into_iter()
-                .map(|w| {
-                    let current = activity.remove(&w.id).map(|a| {
+                .map(|mut w| {
+                    let current = activity.remove(&w.id);
+                    // Its own status is the one of «Colaborar», which may be off.
+                    if current.as_ref().is_some_and(|a| a.manual) && w.status != "disconnected" {
+                        w.status = "transferring".into();
+                    }
+                    let current = current.map(|a| {
                         let tmdb = media_key(a.kind, a.tmdb_id, a.season, a.episode)
                             .and_then(|k| views.get(&k).cloned());
                         WithTmdb {
@@ -1475,6 +1512,7 @@ struct SettingsView {
     /// Group and forum topic of the Telegram summary (D41).
     telegram_stats_chat_id: Option<String>,
     telegram_stats_topic_id: Option<String>,
+    telegram_stats_options: crate::stats_report::Options,
     latest_worker_version: Option<String>,
     min_worker_version: Option<String>,
     /// Whether collaborators see each other on the app's Home (D31).
@@ -1506,6 +1544,7 @@ async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>>
                     telegram_token_set: s.setting(KEY_TOKEN)?.is_some(),
                     telegram_stats_chat_id: s.setting(crate::stats_report::KEY_CHAT)?,
                     telegram_stats_topic_id: s.setting(crate::stats_report::KEY_TOPIC)?,
+                    telegram_stats_options: crate::stats_report::Options::load(s)?,
                     latest_worker_version: s.setting(KEY_LATEST_VERSION)?,
                     min_worker_version: s.setting(crate::store::KEY_MIN_WORKER_VERSION)?,
                     community_visible: s.setting(crate::store::KEY_COMMUNITY_HIDDEN)?.as_deref()
@@ -1534,6 +1573,8 @@ struct SettingsBody {
     /// Absent = keep; empty = remove.
     telegram_stats_chat_id: Option<String>,
     telegram_stats_topic_id: Option<String>,
+    /// Absent = keep.
+    telegram_stats_options: Option<crate::stats_report::Options>,
     latest_worker_version: Option<String>,
     min_worker_version: Option<String>,
     /// Absent = keep.
@@ -1592,6 +1633,15 @@ async fn save_settings(
     {
         return Err(bad("invalid Telegram topic id"));
     }
+    let stats_options = b
+        .telegram_stats_options
+        .map(|o| o.checked())
+        .transpose()
+        .map_err(bad)?
+        .map(|o| serde_json::to_string(&o))
+        .transpose()
+        .map_err(|e| bad(&e.to_string()))?;
+    let stats_changed = stats_options.is_some();
     if let Some(v) = &ver
         && !v.is_empty()
         && proto::parse_version(v).is_none()
@@ -1621,6 +1671,7 @@ async fn save_settings(
                 (KEY_CHAT, chat),
                 (crate::stats_report::KEY_CHAT, stats_chat),
                 (crate::stats_report::KEY_TOPIC, stats_topic),
+                (crate::stats_report::KEY_OPTIONS, stats_options),
                 (KEY_LATEST_VERSION, ver),
                 (crate::store::KEY_MIN_WORKER_VERSION, min_ver),
                 (crate::tmdb::KEY_API_KEY, tmdb_key),
@@ -1648,6 +1699,9 @@ async fn save_settings(
     }
     if tmdb_changed {
         st.tmdb_wake.notify_one();
+    }
+    if stats_changed {
+        st.stats_wake.notify_one();
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1705,6 +1759,20 @@ async fn telegram_stats_test(State(st): State<Shared>) -> ApiResult<StatusCode> 
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The summary as these options would send it now (nothing is sent or saved).
+async fn telegram_stats_preview(
+    State(st): State<Shared>,
+    Json(options): Json<crate::stats_report::Options>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let options = options.checked().map_err(bad)?;
+    let off = st.cfg.offline_after_secs;
+    let html = st
+        .store
+        .run(move |s| crate::stats_report::preview(s, &options, off, now()))
+        .await?;
+    Ok(Json(serde_json::json!({ "html": html })))
 }
 
 // ───────────── replica verification endpoints ─────────────
@@ -2383,6 +2451,10 @@ pub fn router(state: Shared) -> Router {
             post(crate::uploader_catalog::catalog_preview).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/heartbeat", post(heartbeat))
+        .route(
+            "/live-upload",
+            post(live_upload).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))
         .route(
@@ -2454,6 +2526,7 @@ pub fn router(state: Shared) -> Router {
         .route("/replica-accounts/{label}", delete(delete_replica_account))
         .route("/telegram/test", post(telegram_test))
         .route("/telegram/stats-test", post(telegram_stats_test))
+        .route("/telegram/stats-preview", post(telegram_stats_preview))
         .route("/tmdb/test", post(tmdb_test))
         .route("/home", get(home))
         .route("/update", get(admin_update_status))
@@ -2537,6 +2610,7 @@ pub fn state_with_tmdb(
             .ok()
             .map(Arc::new),
         tmdb_wake: Arc::new(tokio::sync::Notify::new()),
+        stats_wake: Arc::new(tokio::sync::Notify::new()),
         replica_wake: Arc::new(tokio::sync::Notify::new()),
         updater: Arc::new(
             reborn_updater::Updater::new(updater_config())
@@ -2845,12 +2919,13 @@ pub fn spawn_api_key_usage_flush(state: &Shared) -> tokio::task::JoinHandle<()> 
     })
 }
 
-/// Starts the Telegram summary at 10:00 and 22:00 (idle until it is configured).
+/// Starts the Telegram summary (idle until it is configured).
 pub fn spawn_stats_report(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
     Some(crate::stats_report::spawn(
         state.store.clone(),
         state.telegram.clone()?,
         state.cfg.offline_after_secs,
+        Arc::clone(&state.stats_wake),
     ))
 }
 

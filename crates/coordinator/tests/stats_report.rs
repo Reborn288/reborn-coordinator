@@ -1,9 +1,9 @@
-//! Telegram summary at 10:00 and 22:00 (D41): contents, terabytes and the top 3.
+//! Telegram summary (D41): contents, terabytes and the first of the ranking.
 
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
-use reborn_coordinator::stats_report::{self, KEY_CHAT, KEY_TOPIC, Previous};
+use reborn_coordinator::stats_report::{self, KEY_CHAT, KEY_TOPIC, Options, Previous};
 use reborn_coordinator::store::*;
 use reborn_coordinator::telegram::{KEY_TOKEN, TelegramClient, TelegramEndpoint};
 use reborn_protocol::{Assignment, CompleteRequest, CompletedFile};
@@ -67,6 +67,13 @@ fn upload(s: &Store, w: &str, bytes: u64, at: i64) {
     complete(s, w, &a, bytes, at);
 }
 
+fn top3() -> Options {
+    Options {
+        top: 3,
+        ..Default::default()
+    }
+}
+
 fn links(s: &Store, n: usize) {
     let text: Vec<String> = (0..n).map(|i| format!("https://h.example/{i}")).collect();
     s.import_links(&text.join("\n"), 0, T0).unwrap();
@@ -87,7 +94,7 @@ fn renders_contents_terabytes_and_top_three() {
     upload(&s, &luis, TB / 2, T0 + 5);
 
     let snap = s.community_report(T0 + 10, OFFLINE).unwrap();
-    let text = stats_report::render(&snap, None, T0 + 10);
+    let text = stats_report::render(&snap, None, T0 + 10, &top3());
     assert!(text.contains("Contenidos: <b>5</b>"), "{text}");
     assert!(text.contains("Subido: <b>10,50 TB</b>"), "{text}");
     assert!(
@@ -110,7 +117,7 @@ fn renders_contents_terabytes_and_top_three() {
     links(&s, 1);
     upload(&s, &pepe, 3 * TB / 2, T0 + SLOT);
     let snap = s.community_report(T0 + SLOT + 1, OFFLINE).unwrap();
-    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT + 1);
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT + 1, &top3());
     assert!(text.contains("Contenidos: <b>6</b> (+1)"), "{text}");
     assert!(
         text.contains("Subido: <b>12,00 TB</b> (+1,50 TB)"),
@@ -130,17 +137,74 @@ fn renders_contents_terabytes_and_top_three() {
     );
 }
 
+/// `w` publishes a manual upload («Subir» in the app).
+fn publish(s: &Store, w: &str, id: &str, at: i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = format!(
+        r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;{id}.mkv&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">{id}@x</segment></segments></file></nzb>"#
+    );
+    let req = reborn_protocol::LocalPublicationRequest {
+        title: id.into(),
+        metadata: None,
+        nzb_xml: xml,
+        manifest: reborn_protocol::LocalPublicationManifest {
+            format: "reborn-manifest/1".into(),
+            job_id: id.into(),
+            created_at: at,
+            files: vec![reborn_protocol::LocalPublicationFile {
+                publish_name: format!("{id}.mkv"),
+                original_name: format!("{id}.mkv"),
+                path: vec![],
+                size: 10,
+                sha256: "a".repeat(64),
+                sample_hash: None,
+                media_info: None,
+            }],
+        },
+        confidence: reborn_protocol::LocalPublicationConfidence::Unverified,
+    };
+    s.publish_local(w, &req, dir.path(), at).unwrap();
+}
+
+#[test]
+fn manual_uploads_are_contents_too() {
+    let s = store();
+    links(&s, 2);
+    let marta = worker(&s, "a", Some("marta"));
+    upload(&s, &marta, TB, T0 + 1);
+    publish(&s, &marta, "one", T0 + 2);
+    publish(&s, &marta, "two", T0 + 3);
+    let snap = s.community_report(T0 + 4, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, None, T0 + 4, &top3());
+    assert!(text.contains("Contenidos: <b>3</b>"), "{text}");
+    assert!(text.contains("· 3 contenidos"), "same as the top 3: {text}");
+
+    // The first summary after the change: the old ones are no gain.
+    let mut old = serde_json::to_value(Previous::of(&snap, T0)).unwrap();
+    old.as_object_mut().unwrap().remove("manual_contents");
+    let old: Previous = serde_json::from_value(old).unwrap();
+    let text = stats_report::render(&snap, Some(&old), T0 + SLOT, &top3());
+    assert!(text.contains("Contenidos: <b>3</b>\n"), "{text}");
+    // From then on they are.
+    let prev = Previous::of(&snap, T0);
+    publish(&s, &marta, "three", T0 + 5);
+    upload(&s, &marta, TB, T0 + 6);
+    let snap = s.community_report(T0 + SLOT, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT, &top3());
+    assert!(text.contains("Contenidos: <b>5</b> (+2)"), "{text}");
+}
+
 #[test]
 fn hidden_community_still_reports_and_empty_ranking_is_friendly() {
     let s = store();
     s.set_setting(KEY_COMMUNITY_HIDDEN, Some("1")).unwrap();
-    let text = stats_report::render(&s.community_report(T0, OFFLINE).unwrap(), None, T0);
+    let text = stats_report::render(&s.community_report(T0, OFFLINE).unwrap(), None, T0, &top3());
     assert!(text.contains("Aún no ha subido nadie"), "{text}");
     links(&s, 1);
     let w = worker(&s, "a", Some("marta"));
     upload(&s, &w, TB, T0 + 1);
     let snap = s.community_report(T0 + 2, OFFLINE).unwrap();
-    assert!(stats_report::render(&snap, None, T0 + 2).contains("marta"));
+    assert!(stats_report::render(&snap, None, T0 + 2, &top3()).contains("marta"));
     assert!(
         s.community(T0 + 2, OFFLINE)
             .unwrap()
@@ -253,7 +317,7 @@ fn fastest_counts_only_since_the_previous_summary_for_newcomers_from_below() {
     upload(&s, &rafa, 3 * TB / 2, T0 + SLOT);
     upload(&s, &first, TB / 2, T0 + SLOT + 1);
     let snap = s.community_report(T0 + SLOT + 2, OFFLINE).unwrap();
-    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT + 2);
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT + 2, &top3());
     assert!(
         text.contains("Subido: <b>113,00 TB</b> (+2,00 TB)"),
         "{text}"
@@ -272,7 +336,7 @@ fn fastest_counts_only_since_the_previous_summary_for_newcomers_from_below() {
         !legacy.ranking.values().any(|e| e.bytes == TB),
         "{legacy:?}"
     );
-    let text = stats_report::render(&snap, Some(&legacy), T0 + SLOT + 2);
+    let text = stats_report::render(&snap, Some(&legacy), T0 + SLOT + 2, &top3());
     assert!(
         text.contains("🔥 Más rápido desde las 10:00: <b>w0</b> (+500,00 GB)"),
         "{text}"
@@ -281,7 +345,7 @@ fn fastest_counts_only_since_the_previous_summary_for_newcomers_from_below() {
     // And no one can gain more than the whole community did.
     let mut stale = prev;
     stale.total_bytes = snap.total_bytes_uploaded - TB;
-    let text = stats_report::render(&snap, Some(&stale), T0 + SLOT + 2);
+    let text = stats_report::render(&snap, Some(&stale), T0 + SLOT + 2, &top3());
     assert!(
         text.contains("🔥 Más rápido desde las 10:00: <b>rafa</b> (+1,00 TB)"),
         "{text}"
@@ -301,7 +365,7 @@ fn an_hourly_baseline_still_gives_gains_until_the_previous_slot() {
     let hourly = Previous::of(&snap, T0 - 3 * 3600);
     upload(&s, &w, TB, T0 - 60);
     let snap = s.community_report(T0 + 1, OFFLINE).unwrap();
-    let text = stats_report::render(&snap, Some(&hourly), T0 + 1);
+    let text = stats_report::render(&snap, Some(&hourly), T0 + 1, &top3());
     assert!(text.contains("Subido: <b>2,00 TB</b> (+1,00 TB)"), "{text}");
     assert!(
         text.contains("🔥 Más rápido desde las 07:00: <b>marta</b> (+1,00 TB)"),
@@ -311,6 +375,78 @@ fn an_hourly_baseline_still_gives_gains_until_the_previous_slot() {
     // one from before yesterday's 22:00 is too old
     let mut old = hourly;
     old.hour = T0 - SLOT - 3600;
-    let text = stats_report::render(&snap, Some(&old), T0 + 1);
+    let text = stats_report::render(&snap, Some(&old), T0 + 1, &top3());
     assert!(!text.contains("(+"), "{text}");
+}
+
+#[test]
+fn every_part_can_be_chosen() {
+    let s = store();
+    links(&s, 26);
+    let mut first = String::new();
+    for i in 0..25u64 {
+        let w = worker(&s, &format!("w{i}"), Some(&format!("w{i}")));
+        upload(&s, &w, (100 - i) * TB, T0 + 1);
+        if i == 0 {
+            first = w;
+        }
+    }
+    let snap = s.community_report(T0 + 10, OFFLINE).unwrap();
+    let text = stats_report::render(&snap, None, T0 + 10, &Options::default());
+    assert!(text.contains("🏆 <b>Top 10</b>"), "{text}");
+    assert!(
+        text.contains("🥉 <b>w2</b> — 98,00 TB · 1 contenidos\n4. <b>w3</b>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("10. <b>w9</b>") && !text.contains("w10"),
+        "{text}"
+    );
+
+    // Everything at its longest still fits in one Telegram message.
+    let prev = Previous::of(&snap, T0);
+    s.set_worker_status(&first, "available", None, T0 + SLOT)
+        .unwrap();
+    s.report_live_upload(
+        &first,
+        &LiveUploadReport {
+            upload_id: "film".into(),
+            title: None,
+            bytes_total: 100,
+            bytes_confirmed: 10,
+            bytes_uploaded: 3_000_000_000,
+            elapsed_secs: 30,
+            ended: false,
+        },
+        T0 + SLOT,
+    )
+    .unwrap();
+    upload(&s, &first, TB, T0 + SLOT);
+    let snap = s.community_report(T0 + SLOT, OFFLINE).unwrap();
+    let all = Options {
+        top: 20,
+        now: true,
+        ..Default::default()
+    };
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT, &all);
+    assert!(text.contains("🚀 Ahora: <b>1</b> subiendo a "), "{text}");
+    assert!(text.contains("20. <b>w19</b>"), "{text}");
+    assert!(text.contains("(+1,00 TB)") && text.contains("🔥"), "{text}");
+    assert!(text.chars().count() < 4_096, "{}", text.chars().count());
+
+    // Only the ranking, without figures of change.
+    let few = Options {
+        top: 5,
+        contents: false,
+        uploaded: false,
+        top_contents: false,
+        gains: false,
+        fastest: false,
+        ..Default::default()
+    };
+    let text = stats_report::render(&snap, Some(&prev), T0 + SLOT, &few);
+    assert_eq!(
+        text,
+        "📊 <b>Reborn · 22:00</b>\n\n🏆 <b>Top 5</b>\n🥇 <b>w0</b> — 101,00 TB\n🥈 <b>w1</b> — 99,00 TB\n🥉 <b>w2</b> — 98,00 TB\n4. <b>w3</b> — 97,00 TB\n5. <b>w4</b> — 96,00 TB"
+    );
 }

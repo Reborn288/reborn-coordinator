@@ -54,9 +54,22 @@ impl Store {
         if delta < 0 || now < since {
             return Ok(());
         }
+        Self::store_upload_sample(settings, tx, worker_id, since, delta, now)
+    }
+
+    /// Stores `bytes` uploaded between `since` and `now`, and updates the
+    /// worker's peak.
+    pub(super) fn store_upload_sample(
+        settings: &super::QueueSettings,
+        tx: &Connection,
+        worker_id: &str,
+        since: i64,
+        bytes: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO worker_upload_samples (worker_id, at, since, bytes) VALUES (?1, ?2, ?3, ?4)",
-            params![worker_id, now, since, delta],
+            params![worker_id, now, since, bytes],
         )?;
         tx.execute(
             "DELETE FROM worker_upload_samples WHERE worker_id = ?1 AND at < ?2",

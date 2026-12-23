@@ -10,14 +10,18 @@ struct Srv {
 }
 
 async fn start() -> Srv {
-    let dir = tempfile::tempdir().unwrap();
+    serve_in(tempfile::tempdir().unwrap(), PW).await
+}
+
+/// A coordinator on the data of `dir`, like after a restart.
+async fn serve_in(dir: tempfile::TempDir, password: &str) -> Srv {
     let st = store::Store::open(&dir.path().join("c.db"), store::QueueSettings::default()).unwrap();
-    let salt = [7u8; 16];
+    let salt = st.admin_salt().unwrap();
     let state = api::state(
         st,
         api::AppConfig {
             nzb_dir: dir.path().join("nzb"),
-            admin_password_hash: api::hash_password(&salt, PW),
+            admin_password_hash: api::hash_password(&salt, password),
             admin_salt: salt,
             secure_cookies: false,
             trust_proxy: false,
@@ -102,6 +106,42 @@ async fn admin_requires_session_and_csrf() {
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
+}
+
+/// The administrator logs in once: only another password (or logging out)
+/// ends the session, not time nor a restart.
+#[tokio::test]
+async fn the_session_lasts_until_the_password_changes() {
+    let mut s = start().await;
+    let c = client();
+    let (cookie, _) = login(&c, &s.base).await;
+    let open = |base: &str| {
+        c.get(format!("{base}/api/v1/admin/session"))
+            .header("cookie", &cookie)
+            .send()
+    };
+    // Opening the panel starts the 400 days over.
+    let r = open(&s.base).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let renewed = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(renewed.starts_with(&cookie), "{renewed}");
+    assert!(renewed.contains("Max-Age=34560000"), "{renewed}");
+
+    // After a restart it is still open…
+    s._task.abort();
+    s = serve_in(s._dir, PW).await;
+    assert_eq!(open(&s.base).await.unwrap().status(), 200);
+    // …with another password it is not, nor for anything else.
+    s._task.abort();
+    s = serve_in(s._dir, "another password").await;
+    assert_eq!(open(&s.base).await.unwrap().status(), 401);
+    let jobs = c
+        .get(format!("{}/api/v1/admin/jobs", s.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jobs.status(), 401);
 }
 
 #[tokio::test]
@@ -663,6 +703,139 @@ async fn community_view_over_http() {
         .await
         .unwrap();
     assert!(last_seen().await > before);
+}
+
+/// What the Telegram summary says and when is chosen in the panel.
+#[tokio::test]
+async fn telegram_summary_options_over_http() {
+    let s = start().await;
+    let c = client();
+    let (cookie, csrf) = login(&c, &s.base).await;
+    let post = |path: &str, body: Value| {
+        c.post(format!("{}/api/v1/admin{path}", s.base))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &csrf)
+            .json(&body)
+            .send()
+    };
+    let saved = || async {
+        let v: Value = c
+            .get(format!("{}/api/v1/admin/settings", s.base))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["telegram_stats_options"].clone()
+    };
+    let default = saved().await;
+    assert_eq!(
+        (&default["hours"], &default["top"]),
+        (&json!([10, 22]), &json!(10))
+    );
+
+    let mut options = default.clone();
+    options["hours"] = json!([23, 0, 12, 12]);
+    options["top"] = json!(20);
+    options["fastest"] = json!(false);
+    let r = post("/settings", json!({"telegram_stats_options": options}))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let now = saved().await;
+    assert_eq!(now["hours"], json!([0, 12, 23]));
+    assert_eq!((&now["top"], &now["fastest"]), (&json!(20), &json!(false)));
+    // Saving something else keeps them.
+    post("/settings", json!({"community_visible": true}))
+        .await
+        .unwrap();
+    assert_eq!(saved().await, now);
+    for bad in [json!({"hours": [24]}), json!({"top": 50})] {
+        let r = post("/settings", json!({"telegram_stats_options": bad}))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+
+    // The preview shows other options without saving them.
+    let r = post(
+        "/telegram/stats-preview",
+        json!({"top": 5, "contents": false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    let html = v["html"].as_str().unwrap();
+    assert!(
+        html.contains("Top 5") && !html.contains("Contenidos"),
+        "{html}"
+    );
+    assert_eq!(saved().await, now);
+}
+
+/// The app reports a manual upload every half a minute.
+#[tokio::test]
+async fn live_manual_uploads_over_http() {
+    let s = start().await;
+    let c = client();
+    let (cookie, csrf) = login(&c, &s.base).await;
+    let enr: Value = c
+        .post(format!("{}/api/v1/admin/enrollment-tokens", s.base))
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"label": "a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let w: Value = c
+        .post(format!("{}/api/v1/worker/register", s.base))
+        .json(&json!({"protocol_version": 1, "enrollment_token": enr["enrollment_token"], "worker_name": "a", "platform": "test", "app_version": "0"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = w["worker_token"].as_str().unwrap();
+    let send = |t: &str, id: &str| {
+        c.post(format!("{}/api/v1/worker/live-upload", s.base))
+            .bearer_auth(t)
+            .json(&json!({"upload_id": id, "title": "Film.mkv", "bytes_total": 100, "bytes_confirmed": 40, "bytes_uploaded": 60_000_000, "elapsed_secs": 30, "ended": false}))
+            .send()
+    };
+    assert_eq!(send("wkr_fake", "f1").await.unwrap().status(), 401);
+    assert_eq!(send(token, "no/slash").await.unwrap().status(), 400);
+    assert_eq!(send(token, "f1").await.unwrap().status(), 204);
+    let v: Value = c
+        .get(format!("{}/api/v1/worker/community", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["online"][0]["status"], "transferring");
+    assert_eq!(v["online"][0]["uploads"][0]["title"], "Film.mkv");
+    assert!(v["upload_bytes_per_sec"].as_u64().unwrap() > 0);
+    // And in the panel's list of people.
+    let v: Value = c
+        .get(format!("{}/api/v1/admin/workers", s.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["workers"][0]["status"], "transferring");
+    assert_eq!(v["workers"][0]["current"]["title"], "Film.mkv");
 }
 
 #[tokio::test]

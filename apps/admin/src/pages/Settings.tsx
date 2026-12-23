@@ -2,8 +2,9 @@ import { Bot, Film, KeyRound, Monitor, Pencil, Plus, ShieldCheck, Trash } from "
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnrollCard from "../components/EnrollCard";
+import StatsReport from "../components/StatsReport";
 import { Button, Card, Chip, Input, Label, Notice, SectionTitle, Select, Status } from "../components/ui";
-import { api, type ReplicaAccount, type Settings } from "../lib/api";
+import { api, type ReplicaAccount, type Settings, type StatsOptions } from "../lib/api";
 
 function Group({ icon: Icon, title, children }: { icon: typeof Bot; title: string; children: React.ReactNode }) {
   return (
@@ -50,6 +51,7 @@ export default function SettingsPage() {
   const [chat, setChat] = useState("");
   const [statsChat, setStatsChat] = useState("");
   const [statsTopic, setStatsTopic] = useState("");
+  const [statsOptions, setStatsOptions] = useState<StatsOptions | null>(null);
   const [tmdbKey, setTmdbKey] = useState("");
   const [version, setVersion] = useState("");
   const [minVersion, setMinVersion] = useState("");
@@ -62,6 +64,7 @@ export default function SettingsPage() {
       setChat(v.telegram_chat_id ?? "");
       setStatsChat(v.telegram_stats_chat_id ?? "");
       setStatsTopic(v.telegram_stats_topic_id ?? "");
+      setStatsOptions(v.telegram_stats_options);
       setVersion(v.latest_worker_version ?? "");
       setMinVersion(v.min_worker_version ?? "");
       setMix(v.dispatch_mix);
@@ -84,6 +87,11 @@ export default function SettingsPage() {
       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     }
   };
+  // «Enviar ahora» sends what is saved, not what is on screen.
+  const statsUnsaved =
+    statsChat !== (s.telegram_stats_chat_id ?? "") ||
+    statsTopic !== (s.telegram_stats_topic_id ?? "") ||
+    JSON.stringify(statsOptions) !== JSON.stringify(s.telegram_stats_options);
   const notice = msg && (
     <Notice tone={msg.ok ? "good" : "bad"} onClose={() => setMsg(null)}>
       {msg.text}
@@ -475,11 +483,12 @@ export default function SettingsPage() {
             </div>
           </div>
           {!s.telegram_token_set && <p className="mt-2 text-sm text-muted">{t("settings.statsNeedsToken")}</p>}
+          {statsOptions && <StatsReport value={statsOptions} onChange={setStatsOptions} />}
           <div className="mt-3 flex flex-wrap gap-2">
-            <Button onClick={() => run(() => api.saveSettings({ telegram_stats_chat_id: statsChat, telegram_stats_topic_id: statsTopic }), t("settings.saved"))}>
+            <Button onClick={() => run(() => api.saveSettings({ telegram_stats_chat_id: statsChat, telegram_stats_topic_id: statsTopic, ...(statsOptions ? { telegram_stats_options: statsOptions } : {}) }), t("settings.saved"))}>
               {t("settings.save")}
             </Button>
-            <Button variant="outline" disabled={!s.telegram_token_set || !s.telegram_stats_chat_id} onClick={() => run(api.telegramStatsTest, t("settings.statsSent"))}>
+            <Button variant="outline" disabled={!s.telegram_token_set || !s.telegram_stats_chat_id || statsUnsaved} title={statsUnsaved ? t("settings.statsSaveFirst") : undefined} onClick={() => run(api.telegramStatsTest, t("settings.statsSent"))}>
               {t("settings.statsSend")}
             </Button>
             {(s.telegram_stats_chat_id || s.telegram_stats_topic_id) && (

@@ -1,11 +1,11 @@
-//! Community summary posted twice a day (10:00 and 22:00, Madrid time) to a
-//! Telegram group, optionally to one forum topic: published contents, total
-//! uploaded and the top 3 of the ranking, with what changed since the
-//! previous summary.
+//! Community summary posted to a Telegram group, optionally to one forum
+//! topic: published contents, total uploaded and the first ones of the
+//! ranking, with what changed since the previous summary.
 //!
-//! Configured from the admin panel (chat id + topic id); it reuses the bot
-//! token of the NZB backup. Without a chat id the task stays idle. Sending
-//! never affects the rest of the coordinator: failures are only logged.
+//! Configured from the admin panel: chat and topic, at which hours it is sent
+//! (Madrid time) and what it says ([`Options`]). It reuses the bot token of
+//! the NZB backup. Without a chat id the task stays idle. Sending never
+//! affects the rest of the coordinator: failures are only logged.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,8 +27,72 @@ const KEY_LAST: &str = "telegram_stats_last";
 /// Shown time zone; UTC if the system lacks time zone data.
 const TIME_ZONE: &str = "Europe/Madrid";
 
-/// Local hours (in [`TIME_ZONE`]) at which the summary is posted.
-pub const SLOT_HOURS: [i8; 2] = [10, 22];
+/// When the summary is sent and what it says (JSON [`Options`]).
+pub const KEY_OPTIONS: &str = "telegram_stats_options";
+/// Most ranking places in one message (Telegram cuts it at 4096 characters).
+pub const MAX_TOP: u8 = 20;
+
+/// Everything the administrator chooses about the summary. Missing fields
+/// take their default, so options added later need no migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// Local hours (in [`TIME_ZONE`]), 0 to 23. Empty = only by hand.
+    pub hours: Vec<u8>,
+    /// Places of the ranking shown (0 = no ranking).
+    pub top: u8,
+    /// «Contenidos» line.
+    pub contents: bool,
+    /// «Subido» line.
+    pub uploaded: bool,
+    /// Who is uploading at that moment, and the speed of everyone.
+    pub now: bool,
+    /// Contents of each person in the ranking.
+    pub top_contents: bool,
+    /// What changed since the previous summary: `(+…)` and ⬆️.
+    pub gains: bool,
+    /// Who uploaded the most since the previous summary.
+    pub fastest: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            hours: vec![10, 22],
+            top: 10,
+            contents: true,
+            uploaded: true,
+            now: false,
+            top_contents: true,
+            gains: true,
+            fastest: true,
+        }
+    }
+}
+
+impl Options {
+    pub fn load(s: &Store) -> Result<Self, StoreError> {
+        Ok(s.setting(KEY_OPTIONS)?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Hours in order and once each; an error for what cannot be sent.
+    pub fn checked(mut self) -> Result<Self, &'static str> {
+        if self.hours.iter().any(|h| *h > 23) {
+            return Err("the summary's hours go from 0 to 23");
+        }
+        self.hours.sort_unstable();
+        self.hours.dedup();
+        if self.top > MAX_TOP {
+            return Err("the summary shows at most 20 places of the ranking");
+        }
+        if self.top == 0 && !(self.contents || self.uploaded || self.now || self.fastest) {
+            return Err("choose at least one line for the summary");
+        }
+        Ok(self)
+    }
+}
 
 fn time_zone() -> jiff::tz::TimeZone {
     jiff::tz::TimeZone::get(TIME_ZONE).unwrap_or(jiff::tz::TimeZone::UTC)
@@ -36,7 +100,7 @@ fn time_zone() -> jiff::tz::TimeZone {
 
 /// The slot instants (unix seconds) of the day before, the day of and the
 /// day after `now`, in order.
-fn slots_around(now: i64) -> Vec<i64> {
+fn slots_around(now: i64, hours: &[u8]) -> Vec<i64> {
     let tz = time_zone();
     let Ok(ts) = jiff::Timestamp::from_second(now) else {
         return Vec::new();
@@ -45,8 +109,8 @@ fn slots_around(now: i64) -> Vec<i64> {
     let mut out = Vec::new();
     for day in [today.yesterday(), Ok(today), today.tomorrow()] {
         let Ok(day) = day else { continue };
-        for h in SLOT_HOURS {
-            if let Ok(z) = day.at(h, 0, 0, 0).to_zoned_datetime(tz.clone()) {
+        for &h in hours {
+            if let Ok(z) = day.at(h as i8, 0, 0, 0).to_zoned_datetime(tz.clone()) {
                 out.push(z.timestamp().as_second());
             }
         }
@@ -55,20 +119,17 @@ fn slots_around(now: i64) -> Vec<i64> {
 }
 
 /// Start of the latest slot at or before `now`.
-pub fn slot_start(now: i64) -> i64 {
-    slots_around(now)
+pub fn slot_start(now: i64, hours: &[u8]) -> i64 {
+    slots_around(now, hours)
         .into_iter()
         .rfind(|&s| s <= now)
         .unwrap_or(now - now.rem_euclid(3600))
 }
 
-/// Seconds until the next slot (always > 0).
-pub fn secs_until_next_slot(now: i64) -> u64 {
-    let next = slots_around(now)
-        .into_iter()
-        .find(|&s| s > now)
-        .unwrap_or(now + 3600 - now.rem_euclid(3600));
-    (next - now) as u64
+/// Seconds until the next slot (always > 0), `None` without hours.
+pub fn secs_until_next_slot(now: i64, hours: &[u8]) -> Option<u64> {
+    let next = slots_around(now, hours).into_iter().find(|&s| s > now)?;
+    Some((next - now) as u64)
 }
 
 /// A topic id is a positive integer (`message_thread_id`).
@@ -113,7 +174,12 @@ pub struct Previous {
     /// Start of the slot it was sent for (unix seconds). Named `hour`
     /// because summaries used to be hourly; the stored JSON keeps the name.
     pub hour: i64,
+    /// Contents from the queue.
     pub contents: u64,
+    /// Contents uploaded manually. `None` in summaries from before they were
+    /// counted: the first one that does shows no jump for the old ones.
+    #[serde(default)]
+    pub manual_contents: Option<u64>,
     pub total_bytes: u64,
     /// Ranking key → bytes and position.
     pub ranking: HashMap<String, PrevEntry>,
@@ -129,6 +195,7 @@ impl Previous {
         Self {
             hour,
             contents: snap.catalog.done,
+            manual_contents: Some(snap.manual_contents),
             total_bytes: snap.total_bytes_uploaded,
             ranking: snap
                 .ranking_with_keys()
@@ -193,6 +260,13 @@ fn local_time(now: i64) -> String {
     }
 }
 
+/// Separates two blocks, whichever ones are shown.
+fn blank_line(s: &mut String) {
+    while !s.ends_with("\n\n") {
+        s.push('\n');
+    }
+}
+
 fn name(e: &RankingEntry) -> String {
     match &e.nick {
         Some(n) => escape(n),
@@ -202,62 +276,92 @@ fn name(e: &RankingEntry) -> String {
 
 /// The message. `prev` gives the gains when it is from the previous slot or
 /// later (a summary saved by an hourly coordinator also counts).
-pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> String {
-    let slot = slot_start(now);
-    let previous_slot = slot_start(slot - 1);
+pub fn render(
+    snap: &CommunitySnapshot,
+    prev: Option<&Previous>,
+    now: i64,
+    options: &Options,
+) -> String {
+    // Without hours the summaries are sent by hand: the last day counts.
+    let (previous_slot, slot) = if options.hours.is_empty() {
+        (now - 86_400, now)
+    } else {
+        let slot = slot_start(now, &options.hours);
+        (slot_start(slot - 1, &options.hours), slot)
+    };
     let prev = prev.filter(|p| p.hour >= previous_slot && p.hour <= slot);
+    let gains = prev.filter(|_| options.gains);
     let mut s = format!("📊 <b>Reborn · {}</b>\n\n", local_time(now));
 
-    s.push_str(&format!(
-        "🎬 Contenidos: <b>{}</b>",
-        thousands(snap.catalog.done)
-    ));
-    if let Some(p) = prev
-        && snap.catalog.done > p.contents
-    {
-        s.push_str(&format!(
-            " (+{})",
-            thousands(snap.catalog.done - p.contents)
-        ));
+    if options.contents {
+        let contents = snap.catalog.done + snap.manual_contents;
+        s.push_str(&format!("🎬 Contenidos: <b>{}</b>", thousands(contents)));
+        if let Some(p) = gains {
+            let before = p.contents + p.manual_contents.unwrap_or(snap.manual_contents);
+            if contents > before {
+                s.push_str(&format!(" (+{})", thousands(contents - before)));
+            }
+        }
+        s.push('\n');
     }
-    s.push_str(&format!(
-        "\n💾 Subido: <b>{}</b>",
-        terabytes(snap.total_bytes_uploaded)
-    ));
-    if let Some(p) = prev
-        && snap.total_bytes_uploaded > p.total_bytes
-    {
+    if options.uploaded {
         s.push_str(&format!(
-            " (+{})",
-            size(snap.total_bytes_uploaded - p.total_bytes)
+            "💾 Subido: <b>{}</b>",
+            terabytes(snap.total_bytes_uploaded)
+        ));
+        if let Some(p) = gains
+            && snap.total_bytes_uploaded > p.total_bytes
+        {
+            s.push_str(&format!(
+                " (+{})",
+                size(snap.total_bytes_uploaded - p.total_bytes)
+            ));
+        }
+        s.push('\n');
+    }
+    if options.now {
+        s.push_str(&format!(
+            "🚀 Ahora: <b>{}</b> subiendo a {}/s\n",
+            thousands(snap.uploading_now() as u64),
+            size(snap.upload_bytes_per_sec)
         ));
     }
 
-    s.push_str("\n\n🏆 <b>Top 3</b>\n");
-    let top: Vec<_> = snap.ranking_with_keys().iter().take(3).collect();
-    if top.is_empty() {
-        s.push_str("Aún no ha subido nadie. ¿Quién abre el marcador?");
+    let top: Vec<_> = snap
+        .ranking_with_keys()
+        .iter()
+        .take(options.top.into())
+        .collect();
+    if options.top > 0 {
+        blank_line(&mut s);
+        s.push_str(&format!("🏆 <b>Top {}</b>\n", options.top));
+        if top.is_empty() {
+            s.push_str("Aún no ha subido nadie. ¿Quién abre el marcador?");
+        }
     }
     for (key, e) in &top {
-        let medal = match e.position {
-            1 => "🥇",
-            2 => "🥈",
-            _ => "🥉",
+        let place = match e.position {
+            1 => "🥇".to_string(),
+            2 => "🥈".to_string(),
+            3 => "🥉".to_string(),
+            n => format!("{n}."),
         };
         s.push_str(&format!(
-            "{medal} <b>{}</b> — {} · {} contenidos",
+            "{place} <b>{}</b> — {}",
             name(e),
-            terabytes(e.bytes_uploaded),
-            thousands(e.jobs_completed)
+            terabytes(e.bytes_uploaded)
         ));
-        let before = prev.and_then(|p| p.ranking.get(key));
+        if options.top_contents {
+            s.push_str(&format!(" · {} contenidos", thousands(e.jobs_completed)));
+        }
+        let before = gains.and_then(|p| p.ranking.get(key));
         if let Some(b) = before
             && e.bytes_uploaded > b.bytes
         {
             s.push_str(&format!(" (+{})", size(e.bytes_uploaded - b.bytes)));
         }
         // climbed since the previous summary (or entered the remembered list)
-        if prev.is_some() && before.is_none_or(|b| e.position < b.position) {
+        if gains.is_some() && before.is_none_or(|b| e.position < b.position) {
             s.push_str(" ⬆️");
         }
         s.push('\n');
@@ -265,7 +369,7 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
 
     // Who gained the most since the previous summary. Nobody can gain more than the whole
     // community did, and without a baseline for an entry its gain is unknown.
-    if let Some(p) = prev {
+    if let Some(p) = prev.filter(|_| options.fastest) {
         let community = snap.total_bytes_uploaded.saturating_sub(p.total_bytes);
         let best = snap
             .ranking_with_keys()
@@ -281,8 +385,9 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
             })
             .max_by_key(|(g, e)| (*g, std::cmp::Reverse(e.position)));
         if let Some((gained, e)) = best {
+            blank_line(&mut s);
             s.push_str(&format!(
-                "\n🔥 Más rápido desde las {}: <b>{}</b> (+{})",
+                "🔥 Más rápido desde las {}: <b>{}</b> (+{})",
                 local_time(p.hour),
                 name(e),
                 size(gained)
@@ -290,6 +395,22 @@ pub fn render(snap: &CommunitySnapshot, prev: Option<&Previous>, now: i64) -> St
         }
     }
     s.trim_end().to_string()
+}
+
+fn previous(s: &Store) -> Result<Option<Previous>, StoreError> {
+    Ok(s.setting(KEY_LAST)?
+        .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+/// The message these options would send now, without sending it.
+pub fn preview(
+    s: &Store,
+    options: &Options,
+    offline_after: i64,
+    now: i64,
+) -> Result<String, StoreError> {
+    let snap = s.community_report(now, offline_after)?;
+    Ok(render(&snap, previous(s)?.as_ref(), now, options))
 }
 
 /// Builds and sends the summary. `scheduled` summaries are sent at most
@@ -303,26 +424,28 @@ pub async fn send(
     now: i64,
     scheduled: bool,
 ) -> Result<bool, String> {
-    let hour = slot_start(now);
     let loaded = store
         .run(move |s| {
             let Some(cfg) = config(s)? else {
                 return Ok(None);
             };
-            let prev: Option<Previous> = s
-                .setting(KEY_LAST)?
-                .and_then(|v| serde_json::from_str(&v).ok());
-            Ok(Some((cfg, prev, s.community_report(now, offline_after)?)))
+            Ok(Some((
+                cfg,
+                previous(s)?,
+                Options::load(s)?,
+                s.community_report(now, offline_after)?,
+            )))
         })
         .await
         .map_err(|e| e.to_string())?;
-    let Some((cfg, prev, snap)) = loaded else {
+    let Some((cfg, prev, options, snap)) = loaded else {
         return Ok(false);
     };
+    let hour = slot_start(now, &options.hours);
     if scheduled && prev.as_ref().is_some_and(|p| p.hour >= hour) {
         return Ok(false);
     }
-    let text = render(&snap, prev.as_ref(), now);
+    let text = render(&snap, prev.as_ref(), now, &options);
     client
         .send_html(&cfg.telegram, cfg.topic, &text)
         .await
@@ -337,17 +460,31 @@ pub async fn send(
     Ok(true)
 }
 
-/// Sends the summary at every slot ([`SLOT_HOURS`]) while it is configured.
+/// Sends the summary at every slot ([`Options::hours`]) while it is
+/// configured. `changed` wakes it up when the hours may have changed.
 pub fn spawn(
     store: Store,
     client: Arc<TelegramClient>,
     offline_after: i64,
+    changed: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            // a second late, so the clock is surely past the slot
-            let wait = secs_until_next_slot(crate::api::now()) + 1;
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let options = store.run(Options::load).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not read the summary's options");
+                Options::default()
+            });
+            let slot = async {
+                match secs_until_next_slot(crate::api::now(), &options.hours) {
+                    // a second late, so the clock is surely past the slot
+                    Some(wait) => tokio::time::sleep(Duration::from_secs(wait + 1)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = slot => {}
+                _ = changed.notified() => continue,
+            }
             let now = crate::api::now();
             match send(&store, &client, offline_after, now, true).await {
                 Ok(true) => tracing::info!("Telegram summary sent"),
@@ -388,6 +525,9 @@ mod tests {
 
     #[test]
     fn slots_at_ten_and_twenty_two_madrid_time() {
+        let hours = &Options::default().hours;
+        let slot_start = |now| slot_start(now, hours);
+        let secs_until_next_slot = |now| secs_until_next_slot(now, hours).unwrap();
         // 2027-01-15 10:00 and 22:00 CET (UTC+1)
         let morning = 1_800_003_600;
         let evening = 1_800_046_800;
@@ -403,5 +543,37 @@ mod tests {
         // The clocks go forward on 2027-03-28: 22:00 CET → 10:00 CEST is 11 h.
         assert_eq!(secs_until_next_slot(1_806_181_200), 11 * 3_600);
         assert_eq!(slot_start(1_806_220_800 - 1), 1_806_181_200);
+    }
+    #[test]
+    fn the_hours_are_configurable() {
+        let morning = 1_800_003_600; // 10:00 CET
+        let hourly: Vec<u8> = (0..24).collect();
+        assert_eq!(slot_start(morning + 1_801, &hourly), morning);
+        assert_eq!(secs_until_next_slot(morning + 1_800, &hourly), Some(1_800));
+        // midnight belongs to the next day
+        assert_eq!(secs_until_next_slot(morning, &[0]), Some(14 * 3_600));
+        assert_eq!(secs_until_next_slot(morning, &[]), None);
+        // The clocks go forward on 2027-03-28: there is no 02:00 that day.
+        let midnight = 1_806_188_400;
+        assert_eq!(secs_until_next_slot(midnight + 3_600, &hourly), Some(3_600));
+    }
+
+    #[test]
+    fn options_are_checked_and_old_ones_still_load() {
+        let o: Options = serde_json::from_str(r#"{"hours":[22,8,22],"top":20}"#).unwrap();
+        let o = o.checked().unwrap();
+        assert_eq!((o.hours.as_slice(), o.top), (&[8, 22][..], 20));
+        assert!(o.contents && o.fastest, "the rest keeps its default");
+        let bad = |f: fn(&mut Options)| {
+            let mut o = Options::default();
+            f(&mut o);
+            o.checked().is_err()
+        };
+        assert!(bad(|o| o.hours = vec![24]));
+        assert!(bad(|o| o.top = 21));
+        assert!(bad(|o| {
+            (o.top, o.contents, o.uploaded, o.fastest) = (0, false, false, false);
+        }));
+        assert!(!bad(|o| o.hours.clear()), "only by hand");
     }
 }

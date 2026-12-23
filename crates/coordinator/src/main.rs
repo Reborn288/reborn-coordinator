@@ -223,7 +223,6 @@ async fn run() -> Result<(), String> {
     if pw.chars().count() < 12 {
         return Err("admin password must have at least 12 characters".into());
     }
-    let salt = reborn_core::ids::random_bytes::<16>();
     let settings = store::QueueSettings {
         lease_secs: std::env::var("REBORN_LEASE_SECS")
             .ok()
@@ -244,6 +243,9 @@ async fn run() -> Result<(), String> {
     }
     let st =
         store::Store::open(&data.join("coordinator.db"), settings).map_err(|e| e.to_string())?;
+    // Kept between restarts, so sessions outlive them while the password is
+    // the same.
+    let salt = st.admin_salt().map_err(|e| e.to_string())?;
     // Indexers (optional): JSON array in a mounted secret file, kept apart
     // from the database. [{"name","api_url","api_key","priority",...}]
     let indexers = match std::env::var("REBORN_INDEXERS_FILE") {

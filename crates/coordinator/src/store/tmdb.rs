@@ -21,7 +21,10 @@ pub type MediaKey = (Kind, i64, Option<i64>, Option<i64>);
 /// A worker's current job, for the panel's people list.
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkerActivity {
+    /// Of the queue, or the manual upload's own id.
     pub job_id: String,
+    /// From «Subir» in the app, not from the queue.
+    pub manual: bool,
     pub title: Option<String>,
     pub kind: Option<Kind>,
     pub tmdb_id: Option<i64>,
@@ -308,7 +311,8 @@ impl Store {
         )?)
     }
 
-    /// What every worker with an active assignment is uploading.
+    /// What every worker is uploading: its active assignment, or a manual
+    /// upload.
     pub fn worker_activity(&self, now: i64) -> Result<HashMap<String, WorkerActivity>, StoreError> {
         let c = self.read();
         let mut st = c.prepare_cached(
@@ -322,6 +326,7 @@ impl Store {
                 r.get::<_, String>(0)?,
                 WorkerActivity {
                     job_id: r.get(1)?,
+                    manual: false,
                     title: r.get(2)?,
                     kind: super::kind_at(r, 3)?,
                     tmdb_id: r.get(4)?,
@@ -333,6 +338,8 @@ impl Store {
                 },
             ))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut activity = rows.collect::<Result<_, _>>()?;
+        self.add_live_uploads(&mut activity, now);
+        Ok(activity)
     }
 }

@@ -847,6 +847,7 @@ mod catalog_search;
 mod catalog_titles;
 mod content_meta;
 mod external_nzb;
+mod live_uploads;
 mod media_json;
 mod public_catalog;
 mod public_lists;
@@ -872,6 +873,7 @@ pub use content_meta::{
     parse_dispatch_mix,
 };
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
+pub use live_uploads::LiveUploadReport;
 pub use public_catalog::{
     MediaAttrs, PublicItem, PublicQuery, hdr_label, hdr_label_with_quality, media_attrs,
     media_attrs_with_quality, resolution_label,
@@ -896,8 +898,6 @@ pub use uploaders::WorkerIdentity;
 pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
 /// Setting that sets the minimum worker version allowed to claim new jobs.
 pub const KEY_MIN_WORKER_VERSION: &str = "min_worker_version";
-/// Ranking entries returned (the requester's own entry is added if lower).
-pub const RANKING_LIMIT: usize = 50;
 /// Online collaborators returned.
 pub const ONLINE_LIMIT: usize = 100;
 /// Latest completed jobs returned.
@@ -1236,6 +1236,8 @@ pub struct CommunitySnapshot {
     pub total_bytes_uploaded: u64,
     pub total_jobs_completed: u64,
     pub catalog: reborn_protocol::CatalogProgress,
+    /// Manual uploads in the catalog (`catalog` counts jobs of the queue only).
+    pub manual_contents: u64,
     /// (key, collaborator), already sorted.
     online: Vec<(String, reborn_protocol::OnlineCollaborator)>,
     /// (key, entry) for every collaborator with uploads, already sorted.
@@ -1268,8 +1270,16 @@ impl CommunitySnapshot {
         &self.ranking
     }
 
-    /// What `worker_id` sees: the first entries of each list, its own
-    /// entries marked, and its own ranking/online entry appended when it
+    /// Collaborators with an upload in progress.
+    pub fn uploading_now(&self) -> usize {
+        self.online
+            .iter()
+            .filter(|(_, c)| !c.uploads.is_empty())
+            .count()
+    }
+
+    /// What `worker_id` sees: the whole ranking and the first ones online,
+    /// with its own entries marked, and its own online entry appended when it
     /// is not among the first ones.
     pub fn view(&self, worker_id: &str) -> reborn_protocol::CommunityOverview {
         let (online_key, rank_key) = self
@@ -1307,7 +1317,8 @@ impl CommunitySnapshot {
             catalog: self.catalog.clone(),
             online_count: self.online.len() as u64,
             online: pick(&self.online, ONLINE_LIMIT, &online_key, |c| c.you = true),
-            ranking: pick(&self.ranking, RANKING_LIMIT, &rank_key, |r| r.you = true),
+            // Complete: whoever just arrived sees its place and who is next.
+            ranking: pick(&self.ranking, usize::MAX, &rank_key, |r| r.you = true),
             recent: self.recent.clone(),
         }
     }
@@ -1335,6 +1346,8 @@ pub struct Store {
     /// it writes, so public searches and panel listings no longer queue
     /// behind claims and heartbeats (nor a slow search behind the queue).
     readers: Arc<Readers>,
+    /// Manual uploads running now (see `live_uploads`).
+    live: Arc<Mutex<live_uploads::LiveUploads>>,
     pub settings: QueueSettings,
 }
 
@@ -1581,6 +1594,7 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             readers: Arc::default(),
+            live: Arc::default(),
             settings,
         })
     }
@@ -1919,6 +1933,22 @@ impl Store {
             }
         }
 
+        // Manual uploads («Subir») show like the jobs of the queue.
+        for (worker, live) in self.live_uploads(now) {
+            let e = uploads.entry(worker).or_default();
+            for (_, u) in live {
+                e.bps = e.bps.saturating_add(u.bps);
+                e.active.push((
+                    u.started_at,
+                    ActiveUpload {
+                        title: u.title,
+                        bytes_total: u.bytes_total,
+                        bytes_confirmed: u.bytes_confirmed,
+                    },
+                ));
+            }
+        }
+
         // Online collaborators, grouped by nick (anonymous computers apart).
         let mut keys = HashMap::with_capacity(workers.len());
         let mut online: HashMap<String, (OnlineCollaborator, Vec<(i64, ActiveUpload)>)> =
@@ -2029,6 +2059,8 @@ impl Store {
                 *slot += n;
             }
         }
+        let manual_contents =
+            to_u64(c.query_row("SELECT COUNT(*) FROM local_publications", [], |r| r.get(0))?);
         let recent = {
             let mut st = c.prepare(
                 // jobs completed before titles existed (D31): their largest file
@@ -2058,6 +2090,7 @@ impl Store {
             total_bytes_uploaded: total_bytes,
             total_jobs_completed: total_jobs,
             catalog,
+            manual_contents,
             online,
             ranking,
             recent,
@@ -4773,34 +4806,81 @@ impl Store {
 
     // ───────────── admin sessions ─────────────
 
-    pub fn create_session(&self, ttl: i64, now: i64) -> Result<(String, String), StoreError> {
+    /// What is stored of a session: its token together with the admin password
+    /// (`key`, see [`Store::admin_salt`]), so changing the password ends every
+    /// session. Without the token it says nothing about the password.
+    fn session_hash(token: &str, key: &[u8; 32]) -> String {
+        hash_token(&format!("{token}:{}", data_encoding::HEXLOWER.encode(key)))
+    }
+
+    /// Salt of the admin password's hash, the same after every restart.
+    pub fn admin_salt(&self) -> Result<[u8; 16], StoreError> {
+        const KEY: &str = "admin_salt";
+        if let Some(salt) = self
+            .setting(KEY)?
+            .and_then(|v| data_encoding::HEXLOWER.decode(v.as_bytes()).ok())
+            .and_then(|v| v.try_into().ok())
+        {
+            return Ok(salt);
+        }
+        let salt = reborn_core::ids::random_bytes::<16>();
+        self.set_setting(KEY, Some(&data_encoding::HEXLOWER.encode(&salt)))?;
+        Ok(salt)
+    }
+
+    pub fn create_session(
+        &self,
+        key: &[u8; 32],
+        ttl: i64,
+        now: i64,
+    ) -> Result<(String, String), StoreError> {
         let token = random_token();
         let csrf = random_token();
         self.conn.lock().unwrap().execute(
             "INSERT INTO admin_sessions (token_hash, csrf, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![hash_token(&token), csrf, now, now + ttl],
+            params![Self::session_hash(&token, key), csrf, now, now + ttl],
         )?;
         Ok((token, csrf))
     }
 
+    /// A valid session lasts `ttl` from now.
+    pub fn renew_session(
+        &self,
+        token: &str,
+        key: &[u8; 32],
+        ttl: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE admin_sessions SET expires_at = ?3 WHERE token_hash = ?1 AND expires_at > ?2",
+            params![Self::session_hash(token, key), now, now + ttl],
+        )?;
+        Ok(())
+    }
+
     /// Returns the CSRF token of a valid session.
-    pub fn session_csrf(&self, token: &str, now: i64) -> Result<String, StoreError> {
+    pub fn session_csrf(
+        &self,
+        token: &str,
+        key: &[u8; 32],
+        now: i64,
+    ) -> Result<String, StoreError> {
         self.conn
             .lock()
             .unwrap()
             .query_row(
                 "SELECT csrf FROM admin_sessions WHERE token_hash = ?1 AND expires_at > ?2",
-                params![hash_token(token), now],
+                params![Self::session_hash(token, key), now],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or(StoreError::Unauthorized)
     }
 
-    pub fn delete_session(&self, token: &str) -> Result<(), StoreError> {
+    pub fn delete_session(&self, token: &str, key: &[u8; 32]) -> Result<(), StoreError> {
         self.conn.lock().unwrap().execute(
             "DELETE FROM admin_sessions WHERE token_hash = ?1",
-            [hash_token(token)],
+            [Self::session_hash(token, key)],
         )?;
         Ok(())
     }

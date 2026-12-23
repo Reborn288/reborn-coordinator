@@ -109,12 +109,14 @@ export const api = {
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
   settings: () => req<Settings>("GET", "/settings"),
-  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; telegram_stats_chat_id?: string; telegram_stats_topic_id?: string; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string; dispatch_mix?: string }) =>
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; telegram_stats_chat_id?: string; telegram_stats_topic_id?: string; telegram_stats_options?: StatsOptions; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string; dispatch_mix?: string }) =>
     req("POST", "/settings", b),
   resetUnavailable: (kind: "movie" | "series", apply: boolean) =>
     req<{ jobs: number; applied: boolean }>("POST", "/jobs/reset-unavailable", { kind, apply }),
   telegramTest: () => req("POST", "/telegram/test"),
   telegramStatsTest: () => req("POST", "/telegram/stats-test"),
+  /** The summary these options would send now (nothing is sent or saved). */
+  telegramStatsPreview: (o: StatsOptions) => req<{ html: string }>("POST", "/telegram/stats-preview", o),
   tmdbTest: () => req("POST", "/tmdb/test"),
   replicaAccounts: () => req<{ accounts: ReplicaAccount[]; max_accounts: number }>("GET", "/replica-accounts"),
   saveReplicaAccount: (input: ReplicaAccountInput) =>
@@ -177,12 +179,27 @@ export interface UpdateStatus {
   total_bytes: number | null;
 }
 
+/** When the Telegram summary is sent and what it says. */
+export interface StatsOptions {
+  /** Madrid time, 0 to 23. Empty: only by hand. */
+  hours: number[];
+  /** Places of the ranking (0 = none). */
+  top: number;
+  contents: boolean;
+  uploaded: boolean;
+  now: boolean;
+  top_contents: boolean;
+  gains: boolean;
+  fastest: boolean;
+}
+
 export interface Settings {
   telegram_chat_id: string | null;
   telegram_token_set: boolean;
   /** Group and forum topic of the Telegram summary. */
   telegram_stats_chat_id: string | null;
   telegram_stats_topic_id: string | null;
+  telegram_stats_options: StatsOptions;
   latest_worker_version: string | null;
   min_worker_version: string | null;
   /** Collaborators see each other (nicks, uploads, ranking) on the app's Home. */

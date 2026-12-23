@@ -379,9 +379,9 @@ fn titles_are_cleaned() {
 }
 
 #[test]
-fn requester_outside_the_first_entries_is_appended() {
+fn everyone_gets_the_whole_ranking() {
     let s = store();
-    let n = RANKING_LIMIT + 5;
+    let n = 120;
     let mut links = String::new();
     for i in 0..n {
         links.push_str(&format!("https://h.example/{i}\n"));
@@ -398,7 +398,8 @@ fn requester_outside_the_first_entries_is_appended() {
     }
     let snap = s.community(T0 + 3, OFFLINE).unwrap();
     let c = snap.view(&last);
-    assert_eq!(c.ranking.len(), RANKING_LIMIT + 1);
+    assert_eq!(c.ranking.len(), n);
+    assert!((1..).zip(&c.ranking).all(|(i, r)| r.position == i));
     let mine = c.ranking.last().unwrap();
     assert!(mine.you);
     assert_eq!(mine.position, n as u64);
@@ -407,9 +408,9 @@ fn requester_outside_the_first_entries_is_appended() {
         Some(format!("nick{}", n - 1).as_str())
     );
     assert_eq!(c.ranking.iter().filter(|r| r.you).count(), 1);
-    // someone in the first entries gets exactly the first entries
+    // the others get the same, without a row of their own
     let first = snap.view("unknown worker");
-    assert_eq!(first.ranking.len(), RANKING_LIMIT);
+    assert_eq!(first.ranking.len(), n);
     assert!(first.ranking.iter().all(|r| !r.you));
     assert_eq!(first.ranking[0].position, 1);
     assert_eq!(first.ranking[0].nick.as_deref(), Some("nick0"));

@@ -111,6 +111,11 @@ regresión:
   nombres de equipo, ids, enlaces ni cuentas. El apodo lo elige cada uno y
   puede no ponerlo. Cualquiera puede usar el mismo apodo que otro (no es una
   identidad verificada). El administrador lo apaga en Ajustes.
+- La sesión del panel no caduca mientras se use (400 días desde la última
+  visita, el máximo de los navegadores): quien use ese navegador entra sin
+  contraseña. Se cierra al salir, y en todos los navegadores al cambiar
+  `REBORN_ADMIN_PASSWORD` y reiniciar: lo guardado de cada sesión depende de
+  la contraseña, que no se guarda.
 - El manifiesto privado contiene los nombres originales: debe protegerse.
 - El coordinador no implementa TLS propio: debe ir detrás de un proxy HTTPS.
 - Ver casos de duplicado residuales en docs/architecture.md.

@@ -1,10 +1,11 @@
-import { Clapperboard, Home as HomeIcon, KeyRound, Languages, ListTodo, LogOut, Search, Settings as SettingsIcon, Users } from "lucide-react";
+import { Clapperboard, Home as HomeIcon, KeyRound, Languages, ListTodo, LogOut, Moon, Search, Settings as SettingsIcon, Sun, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Input, Label, Notice, cn } from "./components/ui";
 import UpdateButton from "./components/UpdateButton";
 import { api } from "./lib/api";
 import { toggleLanguage } from "./lib/i18n";
+import { useTheme } from "./lib/theme";
 import ApiKeys from "./pages/ApiKeys";
 import Catalog from "./pages/Catalog";
 import Dashboard from "./pages/Dashboard";
@@ -87,6 +88,9 @@ function tabFromHash(): Tab {
 
 export default function App() {
   const { t } = useTranslation();
+  const [theme, toggleTheme] = useTheme();
+  const ThemeIcon = theme === "dark" ? Sun : Moon;
+  const themeLabel = t(theme === "dark" ? "common.lightMode" : "common.darkMode");
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [tab, setTabState] = useState<Tab>(tabFromHash);
   const setTab = (v: Tab) => {
@@ -134,6 +138,9 @@ export default function App() {
         </nav>
         <div className="mt-auto flex flex-col gap-0.5">
           <UpdateButton />
+          <button onClick={toggleTheme} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">
+            <ThemeIcon size={18} /> {themeLabel}
+          </button>
           <button onClick={toggleLanguage} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">
             <Languages size={18} /> {t("common.lang")}
           </button>
@@ -148,6 +155,9 @@ export default function App() {
           <Brand />
           <span className="mr-auto" />
           <UpdateButton compact />
+          <Button variant="ghost" size="icon" onClick={toggleTheme} aria-label={themeLabel} title={themeLabel}>
+            <ThemeIcon size={18} />
+          </Button>
           <Button variant="ghost" size="icon" onClick={toggleLanguage} aria-label={t("common.lang")}>
             <Languages size={18} />
           </Button>
