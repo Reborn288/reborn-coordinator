@@ -848,6 +848,7 @@ mod catalog_titles;
 mod content_meta;
 mod external_nzb;
 mod live_uploads;
+mod local_replay;
 mod media_json;
 mod public_catalog;
 mod public_lists;
@@ -3641,7 +3642,7 @@ impl Store {
         nzb_dir: &Path,
         now: i64,
     ) -> Result<(), StoreError> {
-        use reborn_protocol::{LocalMediaKind, LocalPublicationConfidence};
+        use reborn_protocol::LocalPublicationConfidence;
         if req.confidence != LocalPublicationConfidence::Unverified
             || req.title.trim().is_empty()
             || req.title.len() > 512
@@ -3731,18 +3732,11 @@ impl Store {
             return Err(StoreError::Invalid("invalid media metadata".into()));
         }
         {
-            let c = self.conn.lock().unwrap();
-            let existing: Option<String> = c.query_row(
-                "SELECT n.xml_sha256 FROM local_publications p JOIN nzbs n ON n.id=p.nzb_id WHERE p.worker_id=?1 AND p.job_id=?2",
-                params![worker_id, req.manifest.job_id],
-                |r| r.get(0),
-            ).optional()?;
-            if let Some(existing) = existing {
-                return if existing == xml_sha {
-                    Ok(())
-                } else {
-                    Err(StoreError::Conflict)
-                };
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if local_replay::settle(&tx, worker_id, req, &xml_sha, now)? {
+                tx.commit()?;
+                return Ok(());
             }
         }
         let stored = crate::nzb_storage::compress(req.nzb_xml.as_bytes())
@@ -3755,16 +3749,9 @@ impl Store {
         let result = (|| {
             let mut c = self.conn.lock().unwrap();
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing: Option<String> = tx.query_row(
-                "SELECT n.xml_sha256 FROM local_publications p JOIN nzbs n ON n.id=p.nzb_id WHERE p.worker_id=?1 AND p.job_id=?2",
-                params![worker_id, req.manifest.job_id],
-                |r| r.get(0),
-            ).optional()?;
-            if let Some(existing) = existing {
-                if existing == xml_sha {
-                    return Ok(false);
-                }
-                return Err(StoreError::Conflict);
+            if local_replay::settle(&tx, worker_id, req, &xml_sha, now)? {
+                tx.commit()?;
+                return Ok(false);
             }
             tx.execute("INSERT INTO nzbs(id,provenance,state,size,xml_sha256,created_at) VALUES(?1,'local_generated','complete',?2,?3,?4)",params![id,req.nzb_xml.len() as i64,xml_sha,now])?;
             enqueue_replica(
@@ -3789,26 +3776,7 @@ impl Store {
                 "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_uploaded = bytes_uploaded + ?2 WHERE id = ?1",
                 params![worker_id, saturating_i64(posted)],
             )?;
-            // what the uploader confirmed: quality and audio languages
-            let quality = req
-                .metadata
-                .as_ref()
-                .and_then(|m| m.quality.as_deref())
-                .map(|q| clip_str(q.trim(), 32))
-                .filter(|q| !q.is_empty());
-            let audio = req
-                .metadata
-                .as_ref()
-                .map(|m| {
-                    m.audio_languages
-                        .iter()
-                        .take(16)
-                        .map(|l| clip_str(l.trim(), 8).to_ascii_lowercase())
-                        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .filter(|a| !a.is_empty());
+            let identity = local_replay::LocalIdentity::of(req.metadata.as_ref());
             for f in &req.manifest.files {
                 let safe_media = f.media_info.as_ref().map(sanitize_media_info);
                 let media_json = safe_media.as_ref().and_then(media_json::to_json);
@@ -3816,27 +3784,7 @@ impl Store {
                     .as_ref()
                     .and_then(|m| m.duration_secs)
                     .map(|d| d as i64);
-                let (kind, tmdb, season, episode) = req
-                    .metadata
-                    .as_ref()
-                    .map(|m| {
-                        (
-                            Some(match m.kind {
-                                LocalMediaKind::Movie => "movie",
-                                LocalMediaKind::Tv => "series",
-                            }),
-                            m.tmdb_id.map(|x| x as i64),
-                            m.season.map(i64::from),
-                            m.episodes.first().map(|x| i64::from(*x)),
-                        )
-                    })
-                    .unwrap_or((None, None, None, None));
-                let tvdb = req
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.tvdb_id)
-                    .map(|x| x as i64);
-                tx.execute("INSERT INTO catalog_files(nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs,tvdb_id) VALUES(?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17,?18)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,kind,tmdb,season,episode,serde_json::to_string(&f.path).ok(),quality,audio,media_json,duration_secs,tvdb])?;
+                tx.execute("INSERT INTO catalog_files(nzb_id,original_name,publish_name,size,sha256,sample_hash,provenance,confidence,worker_id,published_at,kind,tmdb_id,season,episode,original_path_json,match_source,match_status,quality,audio,media_info_json,duration_secs,tvdb_id) VALUES(?1,?2,?3,?4,?5,?6,'local_generated','unverified',?7,?8,?9,?10,?11,?12,?13,'local','unverified',?14,?15,?16,?17,?18)",params![id,f.original_name,f.publish_name,f.size as i64,f.sha256.to_ascii_lowercase(),f.sample_hash.as_deref().map(str::to_ascii_lowercase),worker_id,now,identity.kind,identity.tmdb_id,identity.season,identity.episode,serde_json::to_string(&f.path).ok(),identity.quality,identity.audio,media_json,duration_secs,identity.tvdb_id])?;
             }
             tx.commit()?;
             Ok(true)
@@ -5094,6 +5042,211 @@ mod local_publication_tests {
             )
             .unwrap();
         assert_eq!((bytes, jobs), (10, 1));
+    }
+
+    /// Episode 1 as one TMDB entry or another; the same file each time, but
+    /// uploaded again (other article names, so another NZB).
+    fn episode(tmdb_id: u64, name: &str, upload: &str) -> reborn_protocol::LocalPublicationRequest {
+        let mut req = request("episode-job");
+        req.title = format!("Show [tmdbid={tmdb_id}] - {name}");
+        req.metadata = Some(reborn_protocol::LocalMediaMetadata {
+            kind: reborn_protocol::LocalMediaKind::Tv,
+            tmdb_id: Some(tmdb_id),
+            tvdb_id: None,
+            season: Some(1),
+            episodes: vec![1],
+            audio_languages: vec!["spa".into()],
+            quality: Some("1080p".into()),
+        });
+        req.nzb_xml = req.nzb_xml.replace("movie.mkv", &format!("{upload}.mkv"));
+        req.nzb_xml = req
+            .nzb_xml
+            .replace("m@example.test", &format!("{upload}@example.test"));
+        let file = &mut req.manifest.files[0];
+        file.publish_name = format!("{upload}.mkv");
+        file.original_name = format!("{name}.mkv");
+        file.path = vec![format!("Show [tmdbid={tmdb_id}]"), "Temporada 1".into()];
+        req
+    }
+
+    /// Adding the same file again under the right title corrects the entry
+    /// already published: it used to be refused, whatever the retries.
+    #[test]
+    fn uploader_corrects_the_identity_of_an_upload() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = episode(328552, "01x01 - Wrong", "first");
+        let right = episode(329424, "01x01 - Right", "second");
+        store
+            .publish_local(&worker, &wrong, dir.path(), 101)
+            .unwrap();
+        let before = store.catalog(None, None, 10).unwrap().remove(0);
+        store
+            .apply_catalog_identification(
+                before.id,
+                None,
+                None,
+                None,
+                None,
+                Some("01x01 - Wrong.mkv"),
+                "local",
+                "confirmed",
+                &[],
+                "normalized",
+                None,
+                102,
+            )
+            .unwrap();
+        // the correction, and the same request again (a lost answer)
+        for now in [103, 104] {
+            store
+                .publish_local(&worker, &right, dir.path(), now)
+                .unwrap();
+        }
+
+        let rows = store.catalog(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1, "corrected, not published twice");
+        let row = &rows[0];
+        assert_eq!((row.id, &row.nzb_id), (before.id, &before.nzb_id));
+        assert_eq!(row.original_name, "01x01 - Right.mkv");
+        assert_eq!(
+            (row.tmdb_id, row.season, row.episode),
+            (Some(329424), Some(1), Some(1))
+        );
+        // named again with the new entry, like a new publication
+        let pending = store.catalog_needing_normalization(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].original_path[0], "Show [tmdbid=329424]");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "the first NZB stays, the second is not stored"
+        );
+
+        let c = store.conn.lock().unwrap();
+        let (title, manifest, jobs, corrections): (String, String, i64, i64) = c
+            .query_row(
+                "SELECT p.title, p.manifest_json,
+                        (SELECT jobs_completed FROM workers WHERE id = p.worker_id),
+                        (SELECT COUNT(*) FROM catalog_events WHERE event_type = 'uploader_correction')
+                 FROM local_publications p",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(title, right.title);
+        assert_eq!((jobs, corrections), (1, 1));
+        // the manifest keeps the names of the articles that were kept
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let file = &manifest[0]["files"][0];
+        assert_eq!(file["publish_name"], "first.mkv");
+        assert_eq!(file["original_name"], "01x01 - Right.mkv");
+        assert_eq!(manifest[1]["tmdb_id"], 329424);
+    }
+
+    /// Only the same content can be corrected.
+    #[test]
+    fn other_content_under_the_same_job_is_still_a_conflict() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        store
+            .publish_local(&worker, &episode(328552, "01x01", "first"), dir.path(), 101)
+            .unwrap();
+        let mut other = episode(329424, "01x01", "second");
+        other.manifest.files[0].sha256 = "c".repeat(64);
+        assert!(matches!(
+            store.publish_local(&worker, &other, dir.path(), 102),
+            Err(StoreError::Conflict)
+        ));
+        let mut unidentified = episode(329424, "01x01", "second");
+        unidentified.metadata = None;
+        assert!(matches!(
+            store.publish_local(&worker, &unidentified, dir.path(), 103),
+            Err(StoreError::Conflict)
+        ));
+        let row = store.catalog(None, None, 10).unwrap().remove(0);
+        assert_eq!(row.tmdb_id, Some(328552));
+    }
+
+    /// A correction made in the panel is not undone by the uploader.
+    #[test]
+    fn uploader_does_not_override_the_panel() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        store
+            .publish_local(&worker, &episode(328552, "01x01", "first"), dir.path(), 101)
+            .unwrap();
+        let id = store.catalog(None, None, 10).unwrap()[0].id;
+        store
+            .set_catalog_meta(
+                id,
+                MediaMeta {
+                    kind: Kind::Series,
+                    tmdb_id: 555,
+                    season: Some(1),
+                    episode: Some(1),
+                    quality: "1080p".into(),
+                    audio: "spa".into(),
+                },
+            )
+            .unwrap();
+        store
+            .publish_local(
+                &worker,
+                &episode(329424, "01x01", "second"),
+                dir.path(),
+                102,
+            )
+            .unwrap();
+        let row = store.catalog(None, None, 10).unwrap().remove(0);
+        assert_eq!(row.tmdb_id, Some(555));
+        assert_eq!(row.original_name, "01x01.mkv");
+    }
+
+    /// Season packs: every file is matched by its content, in any order.
+    #[test]
+    fn uploader_corrects_every_file_of_an_upload() {
+        let (store, worker) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let pack = |tmdb_id: u64, upload: &str, order: [usize; 2]| {
+            let mut req = episode(tmdb_id, "pack", upload);
+            let file = req.manifest.files.remove(0);
+            for n in order {
+                let mut f = file.clone();
+                f.publish_name = format!("{upload}{n}.mkv");
+                f.original_name = format!("{tmdb_id} part {n}.mkv");
+                f.sha256 = n.to_string().repeat(64);
+                req.manifest.files.push(f);
+            }
+            req.nzb_xml = order
+                .iter()
+                .fold(String::from("<nzb>"), |xml, n| {
+                    xml + &format!("<file subject=\"&quot;{upload}{n}.mkv&quot; yEnc\"><groups><group>alt.test</group></groups><segments><segment bytes=\"10\" number=\"1\">{upload}{n}@example.test</segment></segments></file>")
+                })
+                + "</nzb>";
+            req
+        };
+        store
+            .publish_local(&worker, &pack(1, "a", [1, 2]), dir.path(), 101)
+            .unwrap();
+        store
+            .publish_local(&worker, &pack(2, "b", [2, 1]), dir.path(), 102)
+            .unwrap();
+        let c = store.conn.lock().unwrap();
+        let rows: Vec<(String, String, i64)> = c
+            .prepare("SELECT publish_name, original_name, tmdb_id FROM catalog_files ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("a1.mkv".into(), "2 part 1.mkv".into(), 2),
+                ("a2.mkv".into(), "2 part 2.mkv".into(), 2),
+            ]
+        );
     }
 
     /// What the uploader confirmed (languages, quality) and what the worker
