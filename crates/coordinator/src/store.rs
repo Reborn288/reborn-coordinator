@@ -846,6 +846,7 @@ mod api_keys;
 mod catalog_search;
 mod catalog_titles;
 mod content_meta;
+mod copy;
 mod external_nzb;
 mod live_uploads;
 mod local_replay;
@@ -874,6 +875,7 @@ pub use content_meta::{
     DEFAULT_DISPATCH_MIX, KEY_DISPATCH_MIX, MetaImportReport, UnavailableReset, genre_id,
     parse_dispatch_mix,
 };
+pub use copy::{CopyLease, CopyReport, CopyTaskView};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use live_uploads::LiveUploadReport;
 pub use public_catalog::{
@@ -4231,6 +4233,22 @@ impl Store {
             )?;
             Self::event(&tx, now, Some(job), None, "lease_expired", Some(a));
         }
+        // Copy tasks whose lease expired spend one attempt and wait again.
+        let copy_expired: Vec<i64> = {
+            let mut st = tx.prepare(
+                "SELECT id FROM copy_tasks WHERE state = 'assigned' AND lease_expires_at <= ?1",
+            )?;
+            st.query_map([now], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for id in &copy_expired {
+            tx.execute(
+                "UPDATE copy_tasks SET state = CASE WHEN attempts + 1 >= ?3 THEN 'failed' ELSE 'pending' END,
+                    attempts = attempts + 1, worker_id = NULL, lease_hash = NULL, lease_expires_at = NULL,
+                    available_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![id, now, copy::MAX_ATTEMPTS],
+            )?;
+        }
         tx.commit()?;
         Ok(expired.len())
     }
@@ -4353,6 +4371,8 @@ impl Store {
             "UPDATE catalog_events SET catalog_file_id = NULL WHERE catalog_file_id = ?1",
             [id],
         )?;
+        // No foreign key across split files: the copy task goes with the entry.
+        tx.execute("DELETE FROM copy_tasks WHERE catalog_file_id = ?1", [id])?;
         tx.execute("DELETE FROM catalog_files WHERE id = ?1", [id])?;
         let left: i64 = tx.query_row(
             "SELECT COUNT(*) FROM catalog_files WHERE nzb_id = ?1",

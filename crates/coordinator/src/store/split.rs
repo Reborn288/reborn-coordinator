@@ -118,6 +118,31 @@ pub const UPGRADES: &[(&str, &str)] = &[
         CREATE INDEX main.jobs_dispatch_new ON jobs(state, kind, repeated, priority DESC,
             dispatch_undated, dispatch_date DESC, season, episode, quality_rank, created_at);",
     ),
+    // 8. Usenet -> 1Fichier copy queue: one task per catalog entry, a lease
+    //    per worker and the reported staging link waiting for verification.
+    (
+        "main",
+        "CREATE TABLE main.copy_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            catalog_file_id INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('pending','assigned','reported','done','failed')),
+            worker_id TEXT,
+            lease_hash TEXT,
+            lease_expires_at INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_worker TEXT,
+            last_error TEXT,
+            available_at INTEGER NOT NULL DEFAULT 0,
+            staging_url TEXT,
+            remove_code TEXT,
+            size INTEGER,
+            whirlpool TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX main.copy_tasks_live ON copy_tasks(catalog_file_id) WHERE state IN ('pending','assigned','reported');
+        CREATE INDEX main.copy_tasks_claim ON copy_tasks(state, available_at, id);",
+    ),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {

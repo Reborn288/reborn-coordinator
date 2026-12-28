@@ -1905,6 +1905,137 @@ async fn replica_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+pub struct CopyReportBody {
+    lease_token: String,
+    staging_url: String,
+    remove_code: String,
+    size: i64,
+    whirlpool: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct CopyFailBody {
+    lease_token: String,
+    error: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct CopyRenewBody {
+    lease_token: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct EnqueueCopyBody {
+    catalog_file_id: i64,
+}
+
+async fn copy_claim(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let n = now();
+    let assignment = st.store.run(move |s| s.claim_copy(&worker, n)).await?;
+    Ok(Json(serde_json::json!({
+        "assignment": assignment,
+        "retry_after_secs": 30,
+    })))
+}
+
+async fn copy_nzb(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+    Path(task_id): Path<i64>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Response> {
+    let token = headers
+        .get("x-lease-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let n = now();
+    let nzb_id = st
+        .store
+        .run(move |s| s.copy_task_nzb(&worker, task_id, &token, n))
+        .await?;
+    let bytes = stored_nzb(&st, nzb_id).await?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/x-nzb".to_string())],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn copy_report(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+    Path(task_id): Path<i64>,
+    Json(body): Json<CopyReportBody>,
+) -> ApiResult<StatusCode> {
+    let CopyReportBody {
+        lease_token,
+        staging_url,
+        remove_code,
+        size,
+        whirlpool,
+    } = body;
+    let report = crate::store::CopyReport {
+        staging_url,
+        remove_code,
+        size,
+        whirlpool,
+    };
+    let n = now();
+    st.store
+        .run(move |s| s.report_copy(&worker, task_id, &lease_token, &report, n))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn copy_fail(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+    Path(task_id): Path<i64>,
+    Json(body): Json<CopyFailBody>,
+) -> ApiResult<StatusCode> {
+    let n = now();
+    st.store
+        .run(move |s| s.fail_copy(&worker, task_id, &body.lease_token, &body.error, n))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn copy_renew(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+    Path(task_id): Path<i64>,
+    Json(body): Json<CopyRenewBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let n = now();
+    let expires = st
+        .store
+        .run(move |s| s.renew_copy(&worker, task_id, &body.lease_token, n))
+        .await?;
+    Ok(Json(serde_json::json!({ "lease_expires_at": expires })))
+}
+
+async fn enqueue_copy(
+    State(st): State<Shared>,
+    Json(body): Json<EnqueueCopyBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let n = now();
+    let id = st
+        .store
+        .run(move |s| s.enqueue_copy(body.catalog_file_id, n))
+        .await?;
+    Ok(Json(serde_json::json!({ "id": id })))
+}
+
+async fn list_copy_tasks(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let tasks = st.store.run(|s| s.list_copy_tasks()).await?;
+    Ok(Json(serde_json::json!({ "tasks": tasks })))
+}
+
 async fn list_replica_accounts(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let accounts = st.store.run(|s| s.replica_account_views()).await?;
     Ok(Json(serde_json::json!({
@@ -2551,6 +2682,23 @@ pub fn router(state: Shared) -> Router {
             post(replica_poll).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/replica/report", post(replica_report))
+        .route(
+            "/copy/claim",
+            post(copy_claim).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/copy/{task_id}/nzb", get(copy_nzb))
+        .route(
+            "/copy/{task_id}/report",
+            post(copy_report).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/copy/{task_id}/fail",
+            post(copy_fail).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/copy/{task_id}/renew",
+            post(copy_renew).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/profile", post(profile))
         .route("/community", get(community))
         .route(
@@ -2606,6 +2754,7 @@ pub fn router(state: Shared) -> Router {
         .route("/search/import", post(import_candidate))
         .route("/catalog/{id}", delete(delete_catalog))
         .route("/catalog/{id}/meta", post(set_catalog_meta))
+        .route("/copy", get(list_copy_tasks).post(enqueue_copy))
         .route("/catalog/{id}/reidentify", post(reidentify_catalog))
         .route("/export", get(export))
         .route("/settings", get(get_settings).post(save_settings))
