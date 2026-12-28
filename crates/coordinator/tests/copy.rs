@@ -401,3 +401,64 @@ fn a_late_report_from_an_expired_lease_is_lease_invalid() {
         Err(reborn_coordinator::store::StoreError::LeaseInvalid)
     ));
 }
+
+#[test]
+fn deferred_copies_give_up_and_reset() {
+    let f = setup();
+    let id = local_upload(&f, "a", 10, "a");
+    f.store.enqueue_copy(id, T0).expect("enqueue");
+    let lease = f
+        .store
+        .claim_copy(&f.worker, T0)
+        .expect("claim")
+        .expect("lease");
+    let report = reborn_coordinator::store::CopyReport {
+        staging_url: "https://1fichier.com/?abcdef123456".into(),
+        remove_code: "rm".into(),
+        size: 10,
+        whirlpool: "wh".into(),
+    };
+    f.store
+        .report_copy(&f.worker, lease.task_id, &lease.lease_token, &report, T0)
+        .expect("report");
+
+    for i in 0..4 {
+        assert!(
+            !f.store
+                .defer_copy(lease.task_id, "net", T0 + 10 + i, T0 + 10 + i)
+                .expect("defer")
+        );
+    }
+    assert!(
+        f.store
+            .defer_copy(lease.task_id, "net", T0 + 20, T0 + 20)
+            .expect("defer")
+    );
+    f.store
+        .reject_copy(lease.task_id, "copy: net", T0 + 21)
+        .expect("reject");
+    let task = &f.store.list_copy_tasks().expect("list")[0];
+    assert_eq!(task.state, "pending");
+    assert_eq!(task.attempts, 1);
+
+    // Re-reported: the deferral count starts again.
+    let again = f
+        .store
+        .claim_copy(&f.worker, T0 + 100)
+        .expect("claim")
+        .expect("lease");
+    f.store
+        .report_copy(
+            &f.worker,
+            again.task_id,
+            &again.lease_token,
+            &report,
+            T0 + 100,
+        )
+        .expect("report");
+    assert!(
+        !f.store
+            .defer_copy(again.task_id, "net", T0 + 110, T0 + 110)
+            .expect("defer")
+    );
+}

@@ -10,6 +10,8 @@ use serde::Serialize;
 pub const MAX_ATTEMPTS: i64 = 3;
 /// Wait before a failed task is offered again.
 pub const FAIL_BACKOFF_SECS: i64 = 60;
+/// Transient verification failures tolerated before the copy is rejected.
+pub const MAX_DEFERRED: i64 = 5;
 
 /// A task held by one worker.
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +41,7 @@ pub struct CopyTaskView {
     pub worker_id: Option<String>,
     pub attempts: i64,
     pub staging_url: Option<String>,
+    pub central_url: Option<String>,
     pub size: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -81,7 +84,7 @@ fn load(tx: &Transaction<'_>, task_id: i64) -> Result<Option<Task>, StoreError> 
 
 /// Only `https://1fichier.com/?<id>` with an alphanumeric id; returns the
 /// canonical URL rebuilt from the id.
-fn canonical_staging(url: &str) -> Option<String> {
+pub fn canonical_staging(url: &str) -> Option<String> {
     let id = url.strip_prefix("https://1fichier.com/?")?;
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
@@ -367,7 +370,8 @@ impl Store {
     pub fn list_copy_tasks(&self) -> Result<Vec<CopyTaskView>, StoreError> {
         let c = self.read();
         let mut st = c.prepare(
-            "SELECT id, catalog_file_id, state, worker_id, attempts, staging_url, size,
+            "SELECT id, catalog_file_id, state, worker_id, attempts, staging_url,
+                CASE WHEN state = 'done' THEN central_url END, size,
                 created_at, updated_at FROM copy_tasks ORDER BY id DESC LIMIT 200",
         )?;
         let rows = st.query_map([], |r| {
@@ -378,11 +382,156 @@ impl Store {
                 worker_id: r.get(3)?,
                 attempts: r.get(4)?,
                 staging_url: r.get(5)?,
-                size: r.get(6)?,
-                created_at: r.get(7)?,
-                updated_at: r.get(8)?,
+                central_url: r.get(6)?,
+                size: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// A reported copy task waiting for the coordinator's verification.
+#[derive(Debug, Clone)]
+pub struct CopyVerifyJob {
+    pub id: i64,
+    pub staging_url: String,
+    pub central_url: Option<String>,
+    pub size: i64,
+    pub sha256: Option<String>,
+}
+
+impl Store {
+    /// Reported copy tasks, oldest first.
+    pub fn reported_copy_tasks(
+        &self,
+        limit: i64,
+        now: i64,
+    ) -> Result<Vec<CopyVerifyJob>, StoreError> {
+        let c = self.read();
+        let mut st = c.prepare(
+            "SELECT t.id, t.staging_url, t.central_url, c.size, c.sha256
+               FROM copy_tasks t JOIN catalog_files c ON c.id = t.catalog_file_id
+              WHERE t.state = 'reported' AND t.staging_url IS NOT NULL AND t.available_at <= ?2
+              ORDER BY t.available_at, t.id LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit, now], |r| {
+            Ok(CopyVerifyJob {
+                id: r.get(0)?,
+                staging_url: r.get(1)?,
+                central_url: r.get(2)?,
+                size: r.get(3)?,
+                sha256: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The central link of a reported copy, kept so a retry does not copy
+    /// the staging file again.
+    pub fn set_copy_central(&self, id: i64, central_url: &str, now: i64) -> Result<(), StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE copy_tasks SET central_url = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'reported'",
+            params![id, central_url, now],
+        )?;
+        Ok(())
+    }
+
+    /// A transient failure: the task stays reported and is tried again later.
+    /// Returns `true` when it has waited `MAX_DEFERRED` times already and the
+    /// caller must reject it instead.
+    pub fn defer_copy(
+        &self,
+        id: i64,
+        error: &str,
+        retry_at: i64,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let deferred: Option<i64> = tx
+            .query_row(
+                "SELECT deferred FROM copy_tasks WHERE id = ?1 AND state = 'reported'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(deferred) = deferred else {
+            return Err(StoreError::Conflict);
+        };
+        if deferred + 1 >= MAX_DEFERRED {
+            return Ok(true);
+        }
+        let error: String = reborn_core::redact(error).chars().take(500).collect();
+        tx.execute(
+            "UPDATE copy_tasks SET deferred = deferred + 1, last_error = ?2, available_at = ?3, updated_at = ?4
+              WHERE id = ?1 AND state = 'reported'",
+            params![id, error, retry_at, now],
+        )?;
+        tx.commit()?;
+        Ok(false)
+    }
+
+    /// The copy did not match the catalog: one attempt is spent, the report
+    /// is cleared so the task can be copied again, and the central link is
+    /// forgotten.
+    pub fn reject_copy(&self, id: i64, error: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let attempts: Option<i64> = tx
+            .query_row(
+                "SELECT attempts FROM copy_tasks WHERE id = ?1 AND state = 'reported'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(attempts) = attempts else {
+            return Err(StoreError::Conflict);
+        };
+        let attempts = attempts + 1;
+        let state = if attempts >= MAX_ATTEMPTS {
+            "failed"
+        } else {
+            "pending"
+        };
+        let error: String = reborn_core::redact(error).chars().take(500).collect();
+        tx.execute(
+            "UPDATE copy_tasks SET state = ?2, attempts = ?3, last_error = ?4,
+                worker_id = NULL, lease_hash = NULL, lease_expires_at = NULL,
+                staging_url = NULL, remove_code = NULL, size = NULL, whirlpool = NULL,
+                central_url = NULL, deferred = 0, available_at = ?5, updated_at = ?6
+              WHERE id = ?1",
+            params![id, state, attempts, error, now + FAIL_BACKOFF_SECS, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The central copy matched: the task is done and keeps its link. The
+    /// catalog row is re-read in the same statement: if its hash or size
+    /// changed since the report, nothing is written.
+    pub fn finish_copy_verified(
+        &self,
+        id: i64,
+        central_url: &str,
+        sha256: &str,
+        size: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute(
+            "UPDATE copy_tasks SET state = 'done', central_url = ?2, updated_at = ?3
+              WHERE id = ?1 AND state = 'reported'
+                AND EXISTS (SELECT 1 FROM catalog_files c
+                             WHERE c.id = copy_tasks.catalog_file_id
+                               AND c.sha256 = ?4 AND c.size = ?5)",
+            params![id, central_url, now, sha256, size],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
     }
 }

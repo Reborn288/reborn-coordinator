@@ -1541,6 +1541,8 @@ struct SettingsView {
     community_visible: bool,
     /// Whether a TMDB key is stored (the key itself is never returned).
     tmdb_key_set: bool,
+    /// Whether the 1Fichier key of the central account is stored.
+    onefichier_key_set: bool,
     /// Titles with cached TMDB data and ids still to look up.
     tmdb_cached: i64,
     tmdb_pending: i64,
@@ -1559,6 +1561,7 @@ async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>>
                 let (tmdb_cached, tmdb_pending) = s.tmdb_counts(n)?;
                 Ok(SettingsView {
                     tmdb_key_set: s.setting(crate::tmdb::KEY_API_KEY)?.is_some(),
+                    onefichier_key_set: s.setting(crate::store::KEY_ONEFICHIER_API_KEY)?.is_some(),
                     tmdb_cached,
                     tmdb_pending,
                     tmdb_error: s.setting(crate::tmdb::KEY_LAST_ERROR)?,
@@ -1606,6 +1609,8 @@ struct SettingsBody {
     community_visible: Option<bool>,
     /// Absent = keep; empty = remove.
     tmdb_api_key: Option<String>,
+    /// Absent = keep; empty = remove. API key of the central 1Fichier account.
+    onefichier_api_key: Option<String>,
     /// Absent = keep; `"1:5"` (films:episodes) or `"off"`.
     dispatch_mix: Option<String>,
 }
@@ -1616,12 +1621,13 @@ async fn save_settings(
 ) -> ApiResult<StatusCode> {
     use crate::telegram::{KEY_CHAT, KEY_TOKEN, valid_bot_token, valid_chat_id};
     let norm = |v: Option<String>| v.map(|v| v.trim().to_string());
-    let (token, chat, ver, min_ver, tmdb_key) = (
+    let (token, chat, ver, min_ver, tmdb_key, onefichier_key) = (
         norm(b.telegram_bot_token),
         norm(b.telegram_chat_id),
         norm(b.latest_worker_version),
         norm(b.min_worker_version),
         norm(b.tmdb_api_key),
+        norm(b.onefichier_api_key),
     );
     if let Some(k) = &tmdb_key
         && !k.is_empty()
@@ -1708,6 +1714,7 @@ async fn save_settings(
                 (KEY_LATEST_VERSION, ver),
                 (crate::store::KEY_MIN_WORKER_VERSION, min_ver),
                 (crate::tmdb::KEY_API_KEY, tmdb_key),
+                (crate::store::KEY_ONEFICHIER_API_KEY, onefichier_key),
                 (crate::store::KEY_DISPATCH_MIX, mix),
             ] {
                 if let Some(v) = v {
@@ -3136,6 +3143,42 @@ pub fn spawn_tmdb_filler(state: &Shared) -> Option<tokio::task::JoinHandle<()>> 
         client,
         Arc::clone(&state.tmdb_wake),
     ))
+}
+
+/// Verifies the reported copy tasks every `copy_verify::EVERY_SECS` while a
+/// 1Fichier API key is configured.
+pub fn spawn_copy_verifier(state: &Shared) -> tokio::task::JoinHandle<()> {
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                crate::copy_verify::EVERY_SECS,
+            ))
+            .await;
+            let key = match store
+                .run(|s| s.setting(crate::store::KEY_ONEFICHIER_API_KEY))
+                .await
+            {
+                Ok(Some(k)) if !k.trim().is_empty() => k,
+                _ => continue,
+            };
+            let client = match crate::onefichier::OneFichier::new(
+                key,
+                reborn_providers::net_guard::NetPolicy::STRICT,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "copy verifier: no client");
+                    continue;
+                }
+            };
+            match crate::copy_verify::verify_reported_copies(&store, &client, 10, now()).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(verified = n, "copy tasks verified"),
+                Err(e) => tracing::warn!(error = %e, "copy verification failed"),
+            }
+        }
+    })
 }
 
 /// Writes the usage counted per API key since the last call. Counters that

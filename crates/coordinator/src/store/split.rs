@@ -143,6 +143,16 @@ pub const UPGRADES: &[(&str, &str)] = &[
         CREATE UNIQUE INDEX main.copy_tasks_live ON copy_tasks(catalog_file_id) WHERE state IN ('pending','assigned','reported');
         CREATE INDEX main.copy_tasks_claim ON copy_tasks(state, available_at, id);",
     ),
+    // 9. The link of the verified copy in the central 1Fichier account.
+    (
+        "main",
+        "ALTER TABLE main.copy_tasks ADD COLUMN central_url TEXT;",
+    ),
+    // 10. Transient verification failures waited by a reported copy.
+    (
+        "main",
+        "ALTER TABLE main.copy_tasks ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0;",
+    ),
 ];
 
 fn upgrades_of(schema: &str) -> impl Iterator<Item = &'static str> + '_ {

@@ -875,7 +875,7 @@ pub use content_meta::{
     DEFAULT_DISPATCH_MIX, KEY_DISPATCH_MIX, MetaImportReport, UnavailableReset, genre_id,
     parse_dispatch_mix,
 };
-pub use copy::{CopyLease, CopyReport, CopyTaskView};
+pub use copy::{CopyLease, CopyReport, CopyTaskView, CopyVerifyJob, canonical_staging};
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use live_uploads::LiveUploadReport;
 pub use public_catalog::{
@@ -903,6 +903,8 @@ pub use uploaders::WorkerIdentity;
 pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
 /// Setting that sets the minimum worker version allowed to claim new jobs.
 pub const KEY_MIN_WORKER_VERSION: &str = "min_worker_version";
+/// 1Fichier API key of the central account used to verify copy tasks.
+pub const KEY_ONEFICHIER_API_KEY: &str = "onefichier_api_key";
 /// Online collaborators returned.
 pub const ONLINE_LIMIT: usize = 100;
 /// Latest completed jobs returned.
