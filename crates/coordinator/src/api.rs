@@ -1918,6 +1918,10 @@ pub struct CopyReportBody {
 pub struct CopyFailBody {
     lease_token: String,
     error: String,
+    /// True when the worker could not do the task (IP lock, NNTP down): the
+    /// task goes back to the queue without spending an attempt.
+    #[serde(default)]
+    release: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -2000,7 +2004,16 @@ async fn copy_fail(
 ) -> ApiResult<StatusCode> {
     let n = now();
     st.store
-        .run(move |s| s.fail_copy(&worker, task_id, &body.lease_token, &body.error, n))
+        .run(move |s| {
+            s.fail_copy(
+                &worker,
+                task_id,
+                &body.lease_token,
+                &body.error,
+                body.release,
+                n,
+            )
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

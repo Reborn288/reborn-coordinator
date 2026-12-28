@@ -19,6 +19,10 @@ pub struct CopyLease {
     pub nzb_id: String,
     pub lease_token: String,
     pub lease_expires_at: i64,
+    /// The file of the NZB to upload: an NZB can hold several catalog rows.
+    pub publish_name: String,
+    pub size: i64,
+    pub sha256: Option<String>,
 }
 
 /// What the worker reports after uploading to 1Fichier.
@@ -185,14 +189,16 @@ impl Store {
         let Some((task_id, catalog_file_id)) = next else {
             return Ok(None);
         };
-        let nzb_id: String = tx
+        let file: Option<(String, String, i64, Option<String>)> = tx
             .query_row(
-                "SELECT nzb_id FROM catalog_files WHERE id = ?1",
+                "SELECT nzb_id, publish_name, size, sha256 FROM catalog_files WHERE id = ?1",
                 [catalog_file_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()?
-            .ok_or(StoreError::NotFound)?;
+            .optional()?;
+        let Some((nzb_id, publish_name, size, sha256)) = file else {
+            return Err(StoreError::NotFound);
+        };
         let token = format!("lse_{}", random_token());
         let expires = now + self.settings.lease_secs;
         tx.execute(
@@ -207,6 +213,9 @@ impl Store {
             nzb_id,
             lease_token: token,
             lease_expires_at: expires,
+            publish_name,
+            size,
+            sha256,
         }))
     }
 
@@ -328,11 +337,25 @@ impl Store {
         task_id: i64,
         lease_token: &str,
         error: &str,
+        release: bool,
         now: i64,
     ) -> Result<(), StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
         fenced(&tx, worker_id, task_id, lease_token, now)?;
+        if release {
+            // The worker could not do the task (IP lock, NNTP down): back to
+            // the queue without spending an attempt and for anyone to take.
+            let error: String = reborn_core::redact(error).chars().take(500).collect();
+            tx.execute(
+                "UPDATE copy_tasks SET state = 'pending', last_error = ?2, last_worker = NULL,
+                    worker_id = NULL, lease_hash = NULL, lease_expires_at = NULL,
+                    available_at = ?3, updated_at = ?3 WHERE id = ?1",
+                params![task_id, error, now],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         let attempts: i64 = tx.query_row(
             "SELECT attempts FROM copy_tasks WHERE id = ?1",
             [task_id],

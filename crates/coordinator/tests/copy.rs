@@ -247,7 +247,14 @@ fn fail_requeues_and_gives_up() {
         .expect("lease");
 
     f.store
-        .fail_copy(&f.worker, lease.task_id, &lease.lease_token, "boom", T0)
+        .fail_copy(
+            &f.worker,
+            lease.task_id,
+            &lease.lease_token,
+            "boom",
+            false,
+            T0,
+        )
         .expect("fail");
     let task = &f.store.list_copy_tasks().expect("list")[0];
     assert_eq!(task.state, "pending");
@@ -278,6 +285,7 @@ fn fail_requeues_and_gives_up() {
             other.task_id,
             &other.lease_token,
             "nope",
+            false,
             T0 + 61,
         )
         .expect("fail");
@@ -296,6 +304,7 @@ fn fail_requeues_and_gives_up() {
             third.task_id,
             &third.lease_token,
             "boom",
+            false,
             T0 + 122,
         )
         .expect("fail");
@@ -400,4 +409,46 @@ fn a_late_report_from_an_expired_lease_is_lease_invalid() {
             .report_copy("worker-a", a.task_id, &a.lease_token, &report, t),
         Err(reborn_coordinator::store::StoreError::LeaseInvalid)
     ));
+}
+
+#[test]
+fn release_returns_the_task_without_spending_an_attempt() {
+    let f = setup();
+    let id = local_upload(&f, "a", 10, "a");
+    f.store.enqueue_copy(id, T0).expect("enqueue");
+    let lease = f
+        .store
+        .claim_copy(&f.worker, T0)
+        .expect("claim")
+        .expect("lease");
+
+    // The claim says which file of the NZB to upload.
+    assert_eq!(lease.publish_name, "a.mkv");
+    assert_eq!(lease.size, 10);
+    assert_eq!(
+        lease.sha256.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+
+    f.store
+        .fail_copy(
+            &f.worker,
+            lease.task_id,
+            &lease.lease_token,
+            "ip locked",
+            true,
+            T0 + 1,
+        )
+        .expect("release");
+    let task = &f.store.list_copy_tasks().expect("list")[0];
+    assert_eq!(task.state, "pending");
+    assert_eq!(task.attempts, 0);
+
+    // Released for anyone, the same worker included.
+    let again = f
+        .store
+        .claim_copy(&f.worker, T0 + 2)
+        .expect("claim")
+        .expect("lease");
+    assert_eq!(again.task_id, lease.task_id);
 }
