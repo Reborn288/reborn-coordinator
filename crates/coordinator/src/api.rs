@@ -1010,6 +1010,15 @@ async fn set_catalog_meta(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn approve_catalog_entry(
+    State(st): State<Shared>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    st.store.run(move |s| s.approve_catalog_entry(id)).await?;
+    st.tmdb_wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn delete_job(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let n = now();
     st.store.run(move |s| s.delete_job(&id, n)).await?;
@@ -2606,6 +2615,7 @@ pub fn router(state: Shared) -> Router {
         .route("/search/import", post(import_candidate))
         .route("/catalog/{id}", delete(delete_catalog))
         .route("/catalog/{id}/meta", post(set_catalog_meta))
+        .route("/catalog/{id}/approve", post(approve_catalog_entry))
         .route("/catalog/{id}/reidentify", post(reidentify_catalog))
         .route("/export", get(export))
         .route("/settings", get(get_settings).post(save_settings))

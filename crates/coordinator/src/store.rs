@@ -12,6 +12,7 @@
 
 use crate::media::{self, Kind, MediaMeta, Problem};
 use reborn_core::ids::random_token;
+use reborn_media::{MatchSource, MatchStatus};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::Digest;
@@ -2378,6 +2379,41 @@ impl Store {
         Ok(())
     }
 
+    /// A moderator approves the identity already stored (an upload whose
+    /// identity has no TMDB id, e.g. TVDB only).
+    pub fn approve_catalog_entry(&self, id: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nzb_id, original_name)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let n = tx.execute(
+            "UPDATE catalog_files SET match_source = 'manual', match_status = 'confirmed'
+             WHERE id = ?1 AND (tmdb_id IS NOT NULL OR tvdb_id IS NOT NULL)
+               AND (kind = 'movie' OR (kind = 'series' AND episode IS NOT NULL))",
+            [id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Invalid(
+                "no complete identity to approve".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+             VALUES (?1, ?2, 'manual_override', ?3, 'manual', 'approved', ?4)",
+            params![id, nzb_id, original_name, crate::api::now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_priority(&self, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
         Self::priority_tx(&self.conn.lock().unwrap(), id, priority, now)
     }
@@ -4474,9 +4510,9 @@ impl Store {
              WHERE cf.normalized_name IS NULL
                AND cf.match_status NOT IN ('needs_review', 'skipped')
                AND COALESCE(cf.match_source, '') NOT IN ('unidentified_checked', 'skipped_non_video')
-               -- published by its TVDB id because TMDB has no such title:
-               -- asked again only from the panel («reidentify»)
-               AND NOT (cf.tmdb_id IS NULL AND cf.tvdb_id IS NOT NULL AND cf.match_source = 'tvdbid_tag')
+               -- published by its TVDB id because TMDB has no such title, or
+               -- approved by a moderator: asked again only from the panel
+               AND NOT (cf.tmdb_id IS NULL AND cf.tvdb_id IS NOT NULL AND cf.match_source IN ('tvdbid_tag', 'manual'))
                AND (cf.tmdb_id IS NULL OR tm.status IS NULL OR tm.status = 'ok'
                     OR (tm.status = 'error' AND COALESCE(tm.retry_at, 0) <= ?2))
              ORDER BY cf.id DESC LIMIT ?1",
@@ -4605,15 +4641,40 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
-        let row: Option<(String, String)> = tx
+        let row: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                "SELECT nzb_id, original_name, match_source FROM catalog_files WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((nzb_id, original_name)) = row else {
+        let Some((nzb_id, original_name, current_source)) = row else {
             return Err(StoreError::NotFound);
+        };
+        // A title from a local upload is not confirmed until a moderator
+        // approves it in the panel: every automatic result waits as
+        // `needs_review`.
+        let local = tx
+            .query_row(
+                "SELECT 1 FROM local_publications WHERE nzb_id = ?1",
+                [&nzb_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        let match_status = if local
+            && match_status == MatchStatus::Confirmed.as_str()
+            && current_source.as_deref() != Some(MatchSource::Manual.as_str())
+        {
+            MatchStatus::NeedsReview.as_str()
+        } else {
+            match_status
+        };
+        // A moderator's approval keeps the source `manual` across passes.
+        let match_source = if current_source.as_deref() == Some(MatchSource::Manual.as_str()) {
+            MatchSource::Manual.as_str()
+        } else {
+            match_source
         };
         let warnings_json = (!warnings.is_empty())
             .then(|| serde_json::to_string(warnings).ok())

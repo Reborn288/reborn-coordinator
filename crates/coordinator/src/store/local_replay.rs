@@ -189,7 +189,7 @@ fn correct(
         identity.episode
     );
     for (row, file) in rows.iter().zip(&manifest.files) {
-        // As a new publication: it is named and confirmed again.
+        // As a new publication: it is named and reviewed again.
         c.execute(
             "UPDATE catalog_files SET original_name = ?2, original_path_json = ?3, kind = ?4,
                 tmdb_id = ?5, tvdb_id = ?6, imdb_id = NULL, season = ?7, episode = ?8,

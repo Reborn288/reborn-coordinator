@@ -479,9 +479,36 @@ async fn local_upload_gets_languages_from_its_name() {
         .await
         .expect("identify");
     let row = &store.catalog(None, None, 10).expect("catalog")[0];
-    assert_eq!(row.match_status, "confirmed");
+    assert_eq!(
+        row.match_status, "needs_review",
+        "a title the uploader chose is not confirmed"
+    );
     assert_eq!(row.audio.as_deref(), Some("spa"));
     assert_eq!(row.quality.as_deref(), Some("1080p"));
+    let q = reborn_coordinator::store::PublicQuery {
+        kind: Some(reborn_coordinator::media::Kind::Movie),
+        tmdb_id: Some(27205),
+        limit: 10,
+        ..Default::default()
+    };
+    let (_, total) = store.public_search(&q, T0).expect("search");
+    assert_eq!(total, 0, "not published until a moderator approves it");
+
+    // A moderator approves the title in the panel.
+    let meta = reborn_coordinator::media::MediaMeta {
+        kind: reborn_coordinator::media::Kind::Movie,
+        tmdb_id: 27205,
+        season: None,
+        episode: None,
+        quality: "1080p".into(),
+        audio: "spa".into(),
+    };
+    store.set_catalog_meta(row.id, meta).expect("approve");
+    let approved = &store.catalog(None, None, 10).expect("catalog")[0];
+    assert_eq!(approved.match_status, "confirmed");
+    assert_eq!(approved.match_source.as_deref(), Some("manual"));
+    let (_, total) = store.public_search(&q, T0).expect("search");
+    assert_eq!(total, 1, "published after approval");
 }
 
 /// One episode published from a worker's «Subir» with this metadata.
@@ -613,17 +640,25 @@ async fn tvdb_ids_are_kept_and_never_replaced_by_a_guess() {
     let sup = by("01x02");
     assert_eq!(sup.tmdb_id, None, "never TMDB's 1988 Superman");
     assert_eq!(sup.match_source.as_deref(), Some("tvdbid_tag"));
-    assert_eq!(sup.match_status, "confirmed");
+    assert_eq!(sup.match_status, "needs_review");
     assert!(sup.warnings.contains(&"tmdb_missing".to_string()));
 
     let bb = by("02x05");
     assert_eq!(bb.tmdb_id, Some(1396));
     assert_eq!(bb.match_source.as_deref(), Some("tvdbid_tag"));
-    assert_eq!(bb.match_status, "confirmed");
+    assert_eq!(bb.match_status, "needs_review");
 
     let old = by("01x03");
     assert_eq!(old.tmdb_id, None);
     assert_eq!(old.match_status, "needs_review", "1941 is not 1988");
+    assert!(
+        store.approve_catalog_entry(old.id).is_err(),
+        "no id, nothing to approve"
+    );
+
+    // A moderator approves the two uploads; the third one is left out.
+    store.approve_catalog_entry(sup.id).expect("approve sup");
+    store.approve_catalog_entry(bb.id).expect("approve bb");
 
     // published and findable by TVDB id, with the folder's title
     let q = |tvdb: i64| reborn_coordinator::store::PublicQuery {
@@ -654,6 +689,19 @@ async fn tvdb_ids_are_kept_and_never_replaced_by_a_guess() {
     assert_eq!(items.len(), 1);
 
     // not asked to TMDB again on every pass
+    identify_and_normalize_pending(&store, &client, 10)
+        .await
+        .expect("identify");
+    let approved = store.catalog(None, None, 10).expect("catalog");
+    let approved = approved
+        .iter()
+        .find(|r| r.original_name.starts_with("01x02"))
+        .unwrap();
+    assert_eq!(
+        approved.match_status, "confirmed",
+        "approval survives a pass"
+    );
+    assert_eq!(approved.match_source.as_deref(), Some("manual"));
     assert!(
         store
             .catalog_needing_normalization(10)
